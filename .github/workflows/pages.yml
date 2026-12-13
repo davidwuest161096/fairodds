@@ -1,0 +1,54 @@
+name: FairOdds aktualisieren
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: fair-odds-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - id: date
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: fair5-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}
+          restore-keys: |
+            fair5-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-
+      - name: Train or refresh
+        run: |
+          if [ "${{ steps.restore.outputs.cache-hit }}" = "true" ] && [ -f data/models.joblib ]; then
+            python fair.py refresh
+          else
+            python fair.py train --years 10
+          fi
+      - name: Save daily training state
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: ${{ steps.restore.outputs.cache-primary-key }}
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
+        id: deployment
