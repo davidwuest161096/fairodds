@@ -1,2 +1,39 @@
-# fairodds
-Selbstlernendes Fußball-Prognosesystem
+# FairOdds 5.0 – eigenständige Trainingsplattform (Prototyp)
+
+Eine Prognose je Begegnung, ohne manuelle Modellwahl. Das System vergleicht intern vier Kandidaten (reguläre logistische Regression und Histogramm-Gradient-Boosting mit zwei Konfigurationen je Familie) sowie, wenn verfügbar, die unveränderte margenfreie Marktreferenz. Die Datenlage entscheidet, welche validierte Variante verwendet wird. Es gibt keine feste Markt-/Statistikgewichtung. Keine echten Quoten sind im Paket vorab enthalten.
+
+## Start auf dem eigenen PC
+
+Python 3.11 oder 3.12 muss bereits installiert sein; Download bei https://www.python.org/downloads/ (Windows: Python Launcher installieren). ZIP vollständig entpacken. Windows: `start_windows.bat` öffnen. macOS/Linux: im Terminal `sh start_mac_linux.sh` ausführen. Beim ersten Start werden freie Python-Bibliotheken installiert und historische Daten automatisch heruntergeladen. Die Website öffnet sich unter http://127.0.0.1:8765; zuerst kann sie leer sein, bis Training/Datenabruf abgeschlossen sind. Das Terminal zeigt den Fortschritt. Nicht schließen, solange die Anwendung automatisch aktualisieren soll.
+
+Alternative manuelle Befehle (nach Installation der Anforderungen): `python fair.py train --years 10` für ein einmaliges Training, `python fair.py refresh` für neue Quoten, `python fair.py serve` für den fortlaufenden lokalen Betrieb. Für ein schnelleres Ersttraining z.B. `--years 4` verwenden. Der Standard sind 10 Spielzeiten; tatsächlich verfügbare Daten können weniger sein. Alle Quellen werden automatisch heruntergeladen und zwischengespeichert. Lokal: Quoten etwa alle 5 Minuten, Retraining etwa alle 6 Stunden, deutsche Spielpläne alle 30 Minuten, xG-Archiv höchstens täglich. Zeitintervalle verstehen sich als Mindestabstände, Laufzeiten können hinzukommen. Python 3.11/3.12 empfohlen; installierte Pakete benötigen eine Internetverbindung. Keine API-Schlüssel erforderlich.
+
+## Optionale Website im Internet: GitHub Pages
+
+Noch nicht bereitgestellt. Du benötigst ein kostenloses GitHub-Konto. Die kostenlose Pages-Variante benötigt ein öffentliches Repository; Code und veröffentlichte Prognosen sind dann öffentlich, nicht passwortgeschützt. Für den rein privaten lokalen Betrieb ist kein Konto notwendig. Überprüfe vor öffentlicher Veröffentlichung die Nutzungsbedingungen aller Datenquellen für abgeleitete Prognosen. Keine Rohdaten werden mit der Website veröffentlicht. Keine API-Schlüssel ins Repository laden.
+
+1. Erstelle auf https://github.com/new ein öffentliches Repository (z.B. `fairodds`).
+2. Lade alle Dateien dieses Pakets einschließlich `.github/workflows/pages.yml` und `.gitignore` in das Repository hoch. Über den GitHub-Webeditor kannst du die Workflow-Datei notfalls als neue Datei mit dem vollständigen Pfad anlegen. Nicht `data/`, `.venv/` oder persönliche Dateien hochladen.
+3. Unter Settings → Pages → Build and deployment → Source: GitHub Actions wählen. Unter Actions ggf. Workflows aktivieren.
+4. Unter Actions → FairOdds aktualisieren → Run workflow manuell starten. Im Protokoll prüfen, ob Training und Veröffentlichung erfolgreich waren. Die Seite erhält anschließend eine `github.io`-Adresse.
+5. Der beigefügte Zeitplan versucht alle 30 Minuten einen Refresh; einmal je UTC-Tag erfolgt neues Training, solange der Cache funktioniert. GitHub kann Zeitpläne verzögern, verwerfen oder bei Inaktivität deaktivieren. Die Einstellung wurde ressourcenschonend gewählt, nicht als Garantie für Fünf-Minuten-Aktualität. Cache ist kein dauerhaft garantierter Datenspeicher; ein Verlust führt zum erneuten Download/Training. Keine Garantie für unveränderte Gratis-Tarife oder Live-Erreichbarkeit.
+
+## Daten und Modellgrenzen
+
+* Football-Data: https://football-data.co.uk/data.php – historische Ergebnisse, Spielstatistiken (Schüsse, Schüsse aufs Tor) und `PSH/PSD/PSA`-Quoten, soweit vorhanden. Diese historischen Vorabquoten werden entmargt. Historische und aktuelle Markt-Snapshots können verschiedene Vorlaufzeiten zum Anpfiff haben; historische Vergleiche sind daher keine exakte Echtzeitprüfung. Ergebnisse von heute werden aus Sicherheitsgründen erst am nächsten UTC-Tag gelernt. Keine Schüsse aus dem gerade vorhergesagten Spiel werden als Eingabe verwendet.
+* OpenLigaDB: https://www.openligadb.de/ – Spielpläne der drei deutschen Ligen und Ergebnisse der 3. Liga. Teamabgleich über explizite Aliasse, keine spekulativen unscharfen Zuordnungen; unbekannte Namen können zu fehlenden Quoten führen. Für andere Wettbewerbe: zeitliche Gruppierung des TipsAudit-Feeds statt offizieller Runde, keine Vollständigkeitsgarantie.
+* xGMind: https://github.com/ddzyx/xgmind-football-xg-dataset (CC BY 4.0) – automatischer Download des xG-Archivs, Zuordnung nur nach Datum, Teams und Ergebnis. Veröffentlichungsverzug 30 Tage; die Modellmerkmale verwenden vorsorglich 31 Tage. Fehlende Werte werden nicht als null ausgegeben. Kein manueller Upload.
+* TipsAudit: https://tipsaudit.com/api – faire 1X2-Wahrscheinlichkeiten für kommende Spiele. Fünf-Minuten-Cache; das tatsächliche Datenalter des Buchmachers kann größer sein. Die vier Pokal-/UEFA-Wettbewerbe nutzen derzeit mangels geprüfter historischer Trainingsdaten die Marktreferenz als gekennzeichnete Rückfalllösung. Keine unabhängigen Verletzungsdaten, individuellen Spielerbewertungen oder Startelfmerkmale im neuen Prototyp. PitchAPI/SportsAPI Pro und weitere Modellfamilien sind noch nicht integriert; die vorige HTML-Version wird nicht automatisch migriert.
+
+## Training und Qualitätskontrolle
+
+- Chronologische Mannschaftsmerkmale (Elo, Form, Tore, Schüsse, Heim-/Auswärtsbasis, Ruhezeit, xG sofern verfügbar), ohne Ergebnis des vorhergesagten Tages; Elo und gleitende Fenster lernen von neuen Resultaten.
+- 60 % der distinct dates (Training), 20 % Validierung, 20 % späterer Test. Gleicher Kalendertag niemals in zwei Teilmengen. Kandidatenauswahl anhand Validierungs-Log-Loss; der Test wird nur zur Anzeige genutzt. Danach erneutes Fitten auf allen bekannten Daten für die aktuelle Vorhersage. Die Testwerte gehören zur vor dem Test trainierten Konfiguration, nicht zu dem danach neu gefitteten Modell. Keine automatische Ablehnung anhand des Testwerts, um den Test nicht zur Auswahl zu verwenden. Ein besserer Testwert als der Markt ist nicht garantiert.
+- Für Marktdaten und fehlende Marktdaten werden Kandidaten intern auf der jeweils passenden Datenlage geprüft. Nur eine Ausgabe je Partie. Das ist keine fest gewichtete Mischung. Die Marktreferenz kann bei guter Validierung selbst gewählt werden. Teams mit weniger als fünf vorherigen Spielen erhalten nur eine vorhandene Marktreferenz; andernfalls keine Prognose.
+- Alle Wahrscheinlichkeiten positiv und normiert, Quote = 1/p, Darstellung auf zwei Stellen gerundet. Die gerundeten Quoten ergeben beim Rückrechnen u.U. nicht exakt 100 %. Pokale beziehen sich auf reguläre Spielzeit soweit von der Marktquelle so geliefert.
+- Trainingszustand wird als lokale Datei `data/models.joblib` gespeichert; nur eigene vertrauenswürdige Modelldateien laden. Für die aktuelle Version wird bei Retraining aus dem aktualisierten historischen Archiv neu gelernt. Noch kein dauerhaftes Archiv der eigenen Live-Prognosen und kein prospektiver Vergleich auf identischen Prognosezeitpunkten; vor produktivem Einsatz empfehlenswert. Ein späterer historischer Test ist kein Nachweis echter künftiger Überlegenheit. 
+- Test der vier automatisierten Kernfunktionen: `python -m unittest -v test_fair`. Tests verwenden synthetische Daten. In der Entwicklungsumgebung konnte kein externer Live-HTTP-Abruf ausgeführt werden. Keine realen Leistungswerte behauptet.
+
+## Kosten
+
+Python und die verwendeten Bibliotheken sind kostenlos. Die drei öffentlichen Datenquellen benötigen keine Anmeldung. Optionales Cloudhosting via öffentliches GitHub Pages ist an die jeweiligen Freigrenzen und Nutzungsbedingungen gebunden. Keine kostenpflichtigen Schnittstellen und keine automatische Buchung. Lokal können Strom- und Internetkosten anfallen. 
