@@ -1,10 +1,15 @@
 name: FairOdds aktualisieren
 on:
   workflow_dispatch:
+    inputs:
+      force_training:
+        description: Modell jetzt neu trainieren (statt nur Quoten aktualisieren)
+        type: boolean
+        default: false
   schedule:
     - cron: '17,47 * * * *'
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 concurrency:
@@ -12,6 +17,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -30,22 +36,43 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: data
-          key: fair5-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}
+          key: fair6-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            fair5-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-
+            fair6-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-
+            fair6-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-
+      - run: python -m py_compile fair.py
       - name: Train or refresh
+        id: train
+        env:
+          PITCHAPI_KEY: ${{ secrets.PITCHAPI_KEY }}
+          APISPORTS_KEY: ${{ secrets.APISPORTS_KEY }}
+          SPORTSAPIPRO_KEY: ${{ secrets.SPORTSAPIPRO_KEY }}
+          FORCE_TRAINING: ${{ inputs.force_training }}
+          DAY: ${{ steps.date.outputs.day }}
         run: |
-          if [ "${{ steps.restore.outputs.cache-hit }}" = "true" ] && [ -f data/models.joblib ]; then
+          if [ "$FORCE_TRAINING" != "true" ] && [ -f data/models.joblib ] && [ "$(cat data/training_day.txt 2>/dev/null || true)" = "$DAY" ]; then
             python fair.py refresh
+            echo "trained=false" >> "$GITHUB_OUTPUT"
           else
             python fair.py train --years 10
+            printf '%s' "$DAY" > data/training_day.txt
+            echo "trained=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Save daily training state
-        if: steps.restore.outputs.cache-hit != 'true'
+      - name: Save training state
+        if: steps.train.outputs.trained == 'true'
         uses: actions/cache/save@v4
         with:
           path: data
           key: ${{ steps.restore.outputs.cache-primary-key }}
+      - name: Persist forecast and training history
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f state/history.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Archive FairOdds forecasts and training metrics [skip ci]"
+            git push origin HEAD:main
+          fi
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
