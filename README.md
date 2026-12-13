@@ -1,0 +1,2 @@
+# fairodds
+Selbstlernendes Fußball-Prognosesystem
