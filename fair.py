@@ -186,7 +186,7 @@ def train(rows):
         baseline=metrics(y[c],Z[c,-3:]) if market else None
         live=None if best=='Marktreferenz' else factory(best).fit(Z[ok],y[ok])
         regimes[str(market)]={'name':best,'model':live,'test':test,'market_test':baseline,'validation':scores,'train_n':int(ok.sum()),'test_from':str(d2.date())}
-    return {'state':state,'regimes':regimes,'n':len(y),'xg_n':sum(np.isfinite([r['xh'],r['xa']]).all() for r in rows),'last':str(max(days).date())}
+    return {'state':state,'regimes':regimes,'n':len(y),'xg_n':int(sum(np.isfinite([r['xh'],r['xa']]).all() for r in rows)))),'last':str(max(days).date())}
 
 def collect(years=10):
     current=season_year(now()); jobs=[]; errors=[]; rows=defaultdict(list); schedule={}
