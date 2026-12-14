@@ -1,4 +1,4 @@
-"""FairOdds 6.2: chronological feature generation, model selection, live forecasts."""
+"""FairOdds 6.3: chronological feature generation, model selection, live forecasts."""
 from __future__ import annotations
 import argparse, csv, io, json, math, os, re, time, unicodedata, warnings
 from collections import defaultdict, deque
@@ -65,7 +65,7 @@ def club_registry():
     for (source,ident),names in CLUB_ID_NAMES.items():
         for name in names: by_name[(source,name)].add(ident)
     conflicts.extend({'source':a,'id':None,'names':[b]} for (a,b),v in by_name.items() if len(v)>1 and not same_name_ids_ok(a,b,v))
-    return {'version':1,'clubs':{club_id(k):{'canonical':k,'observations':[{'source':a,'name':b,'id':(c or None) if a in ('OpenLigaDB','PitchAPI') else None} for a,b,c in sorted(v)]} for k,v in sorted(CLUB_OBS.items())},'conflicts':[{'source':c['source'],'id':c['id'] if c['source'] in ('OpenLigaDB','PitchAPI') else None,'names':c['names']} for c in conflicts]}
+    return {'version':1,'clubs':{club_id(k):{'canonical':k,'observations':[{'source':a,'name':b,'id':(c or None) if a in ('OpenLigaDB','PitchAPI') or a.startswith('OpenLigaDB:') else None} for a,b,c in sorted(v)]} for k,v in sorted(CLUB_OBS.items())},'conflicts':[{'source':c['source'],'id':c['id'] if c['source'] in ('OpenLigaDB','PitchAPI') or c['source'].startswith('OpenLigaDB:') else None,'names':c['names']} for c in conflicts]}
 
 def utc(s): return pd.to_datetime(s,utc=True,errors='coerce')
 def now(): return pd.Timestamp.now(tz='UTC')
@@ -93,7 +93,7 @@ def fetch(url,ttl=86400):
     file=DATA/(hashlib.sha256(url.encode()).hexdigest()+'.cache')
     if file.exists() and time.time()-file.stat().st_mtime<ttl: return file.read_bytes(),False
     try:
-        r=requests.get(url,timeout=(8,30),headers={'User-Agent':'FairOdds research/6.2'}); r.raise_for_status()
+        r=requests.get(url,timeout=(8,30),headers={'User-Agent':'FairOdds research/6.3'}); r.raise_for_status()
         if len(r.content)>40_000_000: raise ValueError('Datei zu gross')
         if not r.content: raise ValueError('Leere Antwort')
         # Do not replace good cache with an HTML error page.
@@ -120,18 +120,18 @@ def football_rows(raw,league):
         rows.append(dict(data_source='Football-Data',league=league,date=date.normalize(),home=r['HomeTeam'],away=r['AwayTeam'],hg=hg,ag=ag,market=market,hs=num(r.get('HS')),as_=num(r.get('AS')),hst=num(r.get('HST')),ast=num(r.get('AST')),xh=np.nan,xa=np.nan))
     return rows
 
-def openliga(raw,league):
+def openliga(raw,league,source='OpenLigaDB'):
     out=[]; fixtures=[]
     for m in json.loads(raw):
         date=utc(m.get('matchDateTimeUTC')); h=(m.get('team1') or {}).get('teamName'); a=(m.get('team2') or {}).get('teamName'); rnd=(m.get('group') or {}).get('groupOrderID')
         if pd.isna(date) or not h or not a: continue
-        observe_club('OpenLigaDB',h,(m.get('team1') or {}).get('teamId')); observe_club('OpenLigaDB',a,(m.get('team2') or {}).get('teamId'))
-        fixtures.append(dict(data_source='OpenLigaDB',league=league,kickoff=date,home=h,away=a,round=rnd,finished=m.get('matchIsFinished') is True,market=None))
+        observe_club(source,h,(m.get('team1') or {}).get('teamId')); observe_club(source,a,(m.get('team2') or {}).get('teamId'))
+        fixtures.append(dict(data_source=source,league=league,kickoff=date,home=h,away=a,round=rnd,finished=m.get('matchIsFinished') is True,market=None))
         if m.get('matchIsFinished') is not True: continue
         final=[x for x in m.get('matchResults',[]) if x.get('resultTypeID')==2]
         if len(final)!=1: continue
         hg,ag=num(final[0].get('pointsTeam1')),num(final[0].get('pointsTeam2'))
-        if np.isfinite([hg,ag]).all() and min(hg,ag)>=0: out.append(dict(data_source='OpenLigaDB',league=league,date=date.normalize(),home=h,away=a,hg=hg,ag=ag,market=None,hs=np.nan,as_=np.nan,hst=np.nan,ast=np.nan,xh=np.nan,xa=np.nan))
+        if np.isfinite([hg,ag]).all() and min(hg,ag)>=0: out.append(dict(data_source=source,league=league,date=date.normalize(),home=h,away=a,hg=hg,ag=ag,market=None,hs=np.nan,as_=np.nan,hst=np.nan,ast=np.nan,xh=np.nan,xa=np.nan))
     return out,fixtures
 
 def xg_index(raw):
@@ -285,7 +285,7 @@ class OptionalFeed:
         if self.stopped or self.used>=self.limit or time.monotonic()>self.deadline: raise RuntimeError('Abrufgrenze erreicht')
         self.used+=1
         try:
-            r=requests.get(self.base+path,params=params or {},headers={self.header:self.key,'User-Agent':'FairOdds research/6.2'},timeout=(5,15),allow_redirects=False)
+            r=requests.get(self.base+path,params=params or {},headers={self.header:self.key,'User-Agent':'FairOdds research/6.3'},timeout=(5,15),allow_redirects=False)
         except requests.RequestException:
             raise RuntimeError('Netzwerkfehler') from None
         if r.status_code in (401,429): self.stopped=True
@@ -801,8 +801,8 @@ def fill_domestic_schedule(primary,backup,t):
 def select_fixtures(feed,schedule,t):
     allrows=[]
     for l in LEAGUES:
-        f=[r for r in feed if r['league']==l and usable_fixture(r,t)]
-        official=schedule.get(l,[])
+        f=[r for r in feed if r['league']==l and usable_fixture(r,t) and (l not in CUPS or named_cup_fixture(r))]
+        official=[r for r in schedule.get(l,[]) if l not in CUPS or named_cup_fixture(r)]
         unplayed=[r for r in official if usable_fixture(r,t)]
         group=[]
         for r in unplayed:
@@ -830,6 +830,7 @@ def select_fixtures(feed,schedule,t):
         rnd=earliest.get('round')
         if rnd is not None:
             def round_key(v):
+                if l in CUPS: return cup_round_key(v)
                 if l in OPEN_SCHEDULE:
                     m=re.fullmatch(r'(?:matchday |round )?(\d+)',str(v).lower())
                     if m: return int(m.group(1))
@@ -846,6 +847,115 @@ def select_fixtures(feed,schedule,t):
                 r['current']=not cut; seen.update([h,a]); last=k
         allrows.extend(group)
     return sorted(allrows,key=lambda r:r['kickoff'])
+
+# OpenLigaDB is an open, community-maintained schedule source (ODbL).
+# Names/shortcuts verified for 2026/27; later seasons are discovered by exact name.
+OL_CUP_NAMES={'DFB-Pokal':{'dfb pokal','dfb cup'},'Champions League':{'champions league','uefa champions league'},'Europa League':{'europa league','uefa europa league'},'Conference League':{'conference league','uefa conference league','europa conference league','uefa europa conference league'}}
+
+def ol_cup_catalog(raw,year):
+    obj=json.loads(raw); out=defaultdict(set)
+    if not isinstance(obj,list): raise ValueError('OpenLigaDB Katalogformat')
+    for r in obj:
+        if not isinstance(r,dict) or str(r.get('leagueSeason'))!=str(year): continue
+        sport=r.get('sport') or {}
+        if sport.get('sportId')!=1: continue
+        name=norm(re.sub(r'\s+\d{4}\s*[/–-]\s*\d{2,4}\s*$','',str(r.get('leagueName',''))))
+        code=r.get('leagueShortcut')
+        if not isinstance(code,str) or not re.fullmatch(r'[A-Za-z0-9_-]+',code): continue
+        for l,names in OL_CUP_NAMES.items():
+            if name in names: out[l].add(code)
+    return {l:sorted(v) for l,v in out.items()}
+
+def named_cup_fixture(r):
+    # Never publish undrawn opponents or placeholder teams as real fixtures.
+    for k in ('home','away'):
+        name=norm(r.get(k,''))
+        if not name or name in ('none','nan','tbd','tba','n n','offen','unbekannt','noch offen','unknown','bye','freilos','placeholder'): return False
+        if re.match(r'^(?:sieger|verlierer|gewinner|winner|loser|platz|rank|team|mannschaft|qualifikant|qualifier|playoff winner|play off winner|runner up|group winner)(?: |$)',name): return False
+    return team(r['home'])!=team(r['away'])
+
+def cup_round_key(v):
+    if v is None: return None
+    n=norm(v)
+    m=re.fullmatch(r'(?:(?:league phase|group stage|ligaphase|gruppenphase|regular season) )?(?:(?:matchday|round|spieltag) )?(\d+)(?: spieltag)?',n)
+    if m: return int(m.group(1))
+    return n
+
+def next_cup_batch(rows,t):
+    upcoming=sorted([r for r in rows if named_cup_fixture(r) and usable_fixture(r,t)],key=lambda r:r['kickoff'])
+    if not upcoming: return []
+    first=upcoming[0]; key=cup_round_key(first.get('round'))
+    if key is not None:
+        return [r for r in upcoming if cup_round_key(r.get('round'))==key]
+    return [r for r in upcoming if r['kickoff']-first['kickoff']<=pd.Timedelta(days=3)]
+
+def merge_cup_schedule(primary,backup,t):
+    # Prefer the source with the earliest announced round, then the greater number
+    # of fixtures in that round. Do not mix two different round numbering schemes.
+    p=[r for r in primary if named_cup_fixture(r)]; b=[r for r in backup if named_cup_fixture(r)]
+    pn,bn=next_cup_batch(p,t),next_cup_batch(b,t)
+    if not pn: return b if bn else p
+    if not bn: return p
+    if bn[0]['kickoff']<pn[0]['kickoff']-pd.Timedelta(days=3): return b
+    if pn[0]['kickoff']<bn[0]['kickoff']-pd.Timedelta(days=3): return p
+    # When both sources describe the same window, use the fuller schedule as base.
+    if len(bn)>len(pn): p,b,pn,bn=b,p,bn,pn
+    out=list(p); known={team(r[k]) for r in p for k in ('home','away')}
+    for r in bn:
+        h,a=team(r['home']),team(r['away'])
+        if not {h,a}<=known or any(same_fixture(r,z) for z in out): continue
+        if any(usable_fixture(z,t) and abs((z['kickoff']-r['kickoff']).total_seconds())<72*3600 and {h,a}&{team(z['home']),team(z['away'])} for z in out): continue
+        # Only supplement the same round window, with the primary round label.
+        if abs((r['kickoff']-pn[0]['kickoff']).total_seconds())<=3*86400:
+            out.append({**r,'round':pn[0].get('round')})
+    return out
+
+def refresh_cup_schedules(schedule,t,errors):
+    year=season_year(t); catalog={}
+    try:
+        raw,stale=fetch('https://api.openligadb.de/getavailableleagues',21600)
+        catalog=ol_cup_catalog(raw,year)
+        if stale: errors.append('OpenLigaDB Pokalkatalog aus älterem Cache')
+    except Exception: errors.append('OpenLigaDB Pokalkatalog nicht verfügbar')
+    # Verified current-season shortcuts also cover catalog lag or outages.
+    if year==2026:
+        for l,code in {'DFB-Pokal':'dfb','Champions League':'ucl','Europa League':'uel2026','Conference League':'uecl2026'}.items():
+            catalog.setdefault(l,[])
+            if code not in catalog[l]: catalog[l].insert(0,code)
+    for l in LEAGUES:
+        if l not in CUPS: continue
+        primary=schedule.get(l,[])
+        for code in catalog.get(l,[])[:3]:
+            try:
+                raw,stale=fetch(f'https://api.openligadb.de/getmatchdata/{code}/{year}',1800)
+                _,backup=openliga(raw,l,source='OpenLigaDB: '+l+' ('+code+')')
+                blocked=source_conflicts(club_registry())
+                backup=[r for r in backup if not row_conflicted(r,blocked) and season_year(r['kickoff'])==year and named_cup_fixture(r)]
+                if stale: errors.append(l+': OpenLigaDB Pokalspielplan aus älterem Cache')
+                if next_cup_batch(backup,t): primary=merge_cup_schedule(backup,primary,t)
+            except Exception: errors.append(l+': OpenLigaDB Spielplan '+code+' nicht verfügbar')
+        schedule[l]=primary
+    # Refresh PitchAPI only when the independent schedule has no future round or
+    # appears incomplete in the UEFA league phase. No new API key is required.
+    needed=[]
+    for l in CUPS:
+        batch=next_cup_batch(schedule.get(l,[]),t)
+        phase=cup_round_key(batch[0].get('round')) if batch else None
+        round_count=len({(team(r['home']),team(r['away'])) for r in schedule.get(l,[]) if named_cup_fixture(r) and cup_round_key(r.get('round'))==phase})
+        if not batch or (l!='DFB-Pokal' and isinstance(phase,int) and phase<= (6 if l=='Conference League' else 8) and round_count<18): needed.append(l)
+    if not needed: return
+    f=OptionalFeed(PITCH_BASE,PITCH_KEY,'X-API-KEY',5)
+    if not f.key: return
+    try: cat=pitch_catalog(f.get('/leagues',ttl=86400*7))
+    except Exception: errors.append('PitchAPI Pokalspielplan: Katalog nicht verfügbar'); return
+    for l in sorted(needed):
+        if l not in cat: continue
+        try:
+            ms=pitch_list(f,l,cat[l],year,ttl=1800)
+            blocked=source_conflicts(club_registry())
+            backup=[m for m in ms if m['status'] in ('not_started','started','finished') and season_year(m['kickoff'])==year and named_cup_fixture(m) and not row_conflicted(m,blocked)]
+            schedule[l]=merge_cup_schedule(schedule.get(l,[]),backup,t)
+        except Exception: errors.append(l+': PitchAPI Pokalspielplan nicht verfügbar')
 
 def forecast(obj):
     errors=list(obj.get('errors',[])); t=now()
@@ -874,7 +984,18 @@ def forecast(obj):
                     schedule[l]=fill_domestic_schedule(schedule[l],backup,t)
                     after=sum(usable_fixture(r,t) for r in schedule[l])
                     if after>before: errors.append(l+': Ersatzspielplan OpenFootball ('+str(after-before)+' zusätzliche Begegnungen)')
+    refresh_cup_schedules(schedule,t,errors)
+    # Re-check conflicts after new source observations, before matching odds.
+    blocked=source_conflicts({'conflicts':obj.get('registry',{}).get('conflicts',[])+club_registry().get('conflicts',[])})
+    for l in LEAGUES: schedule[l]=[r for r in schedule.get(l,[]) if not row_conflicted(r,blocked)]
     fixtures=select_fixtures([] if stale else feed,schedule,t); rows=[]
+    for l in ('Champions League','Europa League','Conference League'):
+        batch=[r for r in fixtures if r['league']==l and r.get('current')]
+        phase=cup_round_key(batch[0].get('round')) if batch else None
+        if isinstance(phase,int) and phase<= (6 if l=='Conference League' else 8):
+            pairs={(team(r['home']),team(r['away'])) for r in schedule.get(l,[]) if named_cup_fixture(r) and cup_round_key(r.get('round'))==phase}
+            pairs.update((team(r['home']),team(r['away'])) for r in batch)
+            if len(pairs)<18: errors.append(f'{l}: Spieltag möglicherweise unvollständig ({len(pairs)}/18 Begegnungen; Ligaphase)')
     for l in LEAGUES:
         if not any(r['league']==l for r in fixtures): errors.append(l+': Keine bevorstehenden Begegnungen in den verfügbaren Spielplanquellen; Spielpause oder Datenlücke möglich')
     context=live_context(obj,[r for r in fixtures if not r.get('kickoff_unknown')],errors)
@@ -1115,7 +1236,7 @@ def update_archive(payload,results,path=ARCHIVE):
     payload['data_quality']={}
     reg=payload.pop('club_registry',{})
     # Persist only derived club identifiers and names/IDs from sources permitting redistribution; other source IDs stay in memory/cache-free model state.
-    public_reg={'version':1,'clubs':{k:{'canonical':v['canonical'],'observations':[o for o in v['observations'] if o['source'] in ('OpenLigaDB','Football-Data','PitchAPI','TipsAudit','xGMind','OpenFootball')]} for k,v in reg.get('clubs',{}).items()},'conflicts':[{ 'source':c['source'],'names':c['names']} for c in reg.get('conflicts',[])]}
+    public_reg={'version':1,'clubs':{k:{'canonical':v['canonical'],'observations':[o for o in v['observations'] if o['source'] in ('OpenLigaDB','Football-Data','PitchAPI','TipsAudit','xGMind','OpenFootball') or o['source'].startswith('OpenLigaDB:')]} for k,v in reg.get('clubs',{}).items()},'conflicts':[{ 'source':c['source'],'names':c['names']} for c in reg.get('conflicts',[])]}
     atomic_json(ROOT/'state'/'clubs.json',public_reg)
     for l in LEAGUES:
         rr=[r for r in payload['rows'] if r['league']==l and r['current']]; rep=payload['report'].get(l,{})
@@ -1171,7 +1292,37 @@ def main():
         backup=[{**fixture,'kickoff':d+pd.Timedelta(days=20)}]
         assert len(fill_domestic_schedule(prim,backup,d))==2
         assert len(fill_domestic_schedule(prim,[{**backup[0],'home':'HSV','away':'Elversberg'}],d))==1
-        print('FairOdds 6.2 selftest OK'); return
+        catalog=json.dumps([{'leagueName':'Europa League 2026/27','leagueSeason':'2026','leagueShortcut':'uel2026','sport':{'sportId':1}},{'leagueName':'UEFA Women’s Champions League 2026/27','leagueSeason':'2026','leagueShortcut':'wrong','sport':{'sportId':1}},{'leagueName':'Champions League 2025/26','leagueSeason':'2025','leagueShortcut':'old','sport':{'sportId':1}}])
+        assert ol_cup_catalog(catalog,2026)=={'Europa League':['uel2026']}
+        t=pd.Timestamp('2026-12-14',tz='UTC'); k=pd.Timestamp('2027-01-21T20:00Z')
+        cup=[dict(league='Europa League',home='Club '+str(i),away='Club '+str(i+18),kickoff=k,round=7,finished=False,market=None,data_source='OpenLigaDB') for i in range(18)]
+        # A future round weeks away is still current, even with no market feed.
+        assert len([r for r in select_fixtures([],{'Europa League':cup},t) if r['current']])==18
+        assert all(r['market'] is None for r in select_fixtures([],{'Europa League':cup},t))
+        assert len(merge_cup_schedule(cup[:5],cup,t))==18
+        assert len(merge_cup_schedule(cup,cup,t))==18
+        assert not named_cup_fixture({**cup[0],'away':'Sieger Spiel 3'})
+        assert cup_round_key('League phase - Matchday 7')==7
+        assert not select_fixtures([],{'Europa League':[{**cup[0],'away':'TBD'}]},t)
+        # Mock actual HTTP boundary; no credentials or remote requests in selftest.
+        original_fetch=globals()['fetch']; original_feed=globals()['OptionalFeed']
+        def fake_fetch(url,ttl):
+            if url.endswith('getavailableleagues'): return catalog,False
+            if '/uel2026/' in url:
+                return json.dumps([{'matchDateTimeUTC':k.isoformat(),'team1':{'teamName':r['home'],'teamId':i+1},'team2':{'teamName':r['away'],'teamId':i+19},'group':{'groupOrderID':7},'matchIsFinished':False} for i,r in enumerate(cup)]),False
+            raise ValueError('fixture unavailable')
+        class NoOptionalFeed:
+            def __init__(self,*args): self.key=''
+        try:
+            globals()['fetch']=fake_fetch; globals()['OptionalFeed']=NoOptionalFeed
+            schedules={}; refresh_cup_schedules(schedules,t,[])
+            assert len(schedules['Europa League'])==18
+            assert all(r['data_source']=='OpenLigaDB: Europa League (uel2026)' for r in schedules['Europa League'])
+            observe_club('OpenLigaDB',cup[0]['home'],99999)
+            assert not row_conflicted(schedules['Europa League'][0],source_conflicts(club_registry()))
+        finally:
+            globals()['fetch']=original_fetch; globals()['OptionalFeed']=original_feed
+        print('FairOdds 6.3 selftest OK'); return
     if args.action=='train': publish(refresh_training(args.years))
     elif args.action=='refresh': publish(load())
     else:
