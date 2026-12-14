@@ -36,14 +36,15 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: data
-          key: fair61-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: fair62-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            fair61-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-
-            fair61-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-
+            fair62-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-
+            fair62-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-
+            fair61-${{ runner.os }}-
             fair6-${{ runner.os }}-
       - name: Migrate cached source data
         run: |
-          if [ "$(cat data/model_schema.txt 2>/dev/null || true)" != "6.1" ]; then
+          if [ "$(cat data/model_schema.txt 2>/dev/null || true)" != "6.2" ]; then
             rm -f data/models.joblib data/training_day.txt
           fi
       - run: python -m py_compile fair.py && python fair.py selftest
@@ -62,7 +63,7 @@ jobs:
           else
             python fair.py train --years 10
             printf '%s' "$DAY" > data/training_day.txt
-            printf '%s' '6.1' > data/model_schema.txt
+            printf '%s' '6.2' > data/model_schema.txt
             echo "trained=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Save training state
