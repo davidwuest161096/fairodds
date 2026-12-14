@@ -19,7 +19,7 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
@@ -36,11 +36,17 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: data
-          key: fair6-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: fair61-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            fair6-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-
-            fair6-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-
-      - run: python -m py_compile fair.py
+            fair61-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-
+            fair61-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-
+            fair6-${{ runner.os }}-
+      - name: Migrate cached source data
+        run: |
+          if [ "$(cat data/model_schema.txt 2>/dev/null || true)" != "6.1" ]; then
+            rm -f data/models.joblib data/training_day.txt
+          fi
+      - run: python -m py_compile fair.py && python fair.py selftest
       - name: Train or refresh
         id: train
         env:
@@ -56,6 +62,7 @@ jobs:
           else
             python fair.py train --years 10
             printf '%s' "$DAY" > data/training_day.txt
+            printf '%s' '6.1' > data/model_schema.txt
             echo "trained=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Save training state
@@ -68,7 +75,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f state/history.json
+          git add -f state/history.json state/clubs.json
           if ! git diff --cached --quiet; then
             git commit -m "Archive FairOdds forecasts and training metrics [skip ci]"
             git push origin HEAD:main
