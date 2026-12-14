@@ -1,4 +1,4 @@
-"""FairOdds 5: chronological feature generation, model selection, live forecasts."""
+"""FairOdds 6.2: chronological feature generation, model selection, live forecasts."""
 from __future__ import annotations
 import argparse, csv, io, json, math, os, re, time, unicodedata, warnings
 from collections import defaultdict, deque
@@ -23,12 +23,14 @@ LEAGUES={'Bundesliga':'D1','2. Bundesliga':'D2','3. Liga':None,'DFB-Pokal':None,
 GER={'Bundesliga':'bl1','2. Bundesliga':'bl2','3. Liga':'bl3'}
 ALIASES={'Germany Bundesliga':'Bundesliga','German Bundesliga':'Bundesliga','Germany 2. Bundesliga':'2. Bundesliga','Germany Bundesliga 2':'2. Bundesliga','Bundesliga 2':'2. Bundesliga','Germany 2nd Bundesliga':'2. Bundesliga','Germany 3. Liga':'3. Liga','German 3. Liga':'3. Liga','Germany DFB Pokal':'DFB-Pokal','DFB Pokal':'DFB-Pokal','England Premier League':'Premier League','English Premier League':'Premier League','Italy Serie A':'Serie A','Italian Serie A':'Serie A','Spain La Liga':'La Liga','Spanish La Liga':'La Liga','France Ligue 1':'Ligue 1','French Ligue 1':'Ligue 1','UEFA Champions League':'Champions League','UEFA Europa League':'Europa League','UEFA Conference League':'Conference League','UEFA Europa Conference League':'Conference League','Europa Conference League':'Conference League'}
 def norm(s): return re.sub(r'[^a-z0-9]+',' ',unicodedata.normalize('NFKD',str(s).lower().replace('ß','ss')).encode('ascii','ignore').decode()).strip()
+ALIASES.update({'Ligue 1 France':'Ligue 1',"Ligue 1 McDonald's":'Ligue 1',"France Ligue 1 McDonald's":'Ligue 1'})
 LLOOK={norm(k):v for k,v in {**{k:k for k in LEAGUES},**ALIASES}.items()}
 # Explicit aliases only: ambiguous names must not be joined by fuzzy matching.
 TEAM_GROUPS=['bayern munich|bayern munchen|fc bayern munchen|bayern','borussia dortmund|dortmund|bvb','tsg hoffenheim|hoffenheim|tsg 1899 hoffenheim','rb leipzig|leipzig|rasenballsport leipzig','borussia monchengladbach|m gladbach|gladbach|monchengladbach','bayer leverkusen|leverkusen|bayer 04 leverkusen','eintracht frankfurt|frankfurt|ein frankfurt','vfb stuttgart|stuttgart','werder bremen|bremen|sv werder bremen','vfl wolfsburg|wolfsburg','sc freiburg|freiburg','mainz|mainz 05|fsv mainz 05|1 fsv mainz 05','augsburg|fc augsburg','union berlin|1 fc union berlin','koln|cologne|fc koln|1 fc koln','hamburg|hamburger sv|hamburg sv|hsv','st pauli|fc st pauli','bochum|vfl bochum','dusseldorf|fortuna dusseldorf','hertha|hertha berlin|hertha bsc','schalke|schalke 04|fc schalke 04','hannover|hannover 96','paderborn|sc paderborn|sc paderborn 07','karlsruhe|karlsruher sc','nurnberg|nuremberg|1 fc nurnberg','bielefeld|arminia bielefeld|dsc arminia bielefeld','braunschweig|eintracht braunschweig','magdeburg|1 fc magdeburg','darmstadt|darmstadt 98|sv darmstadt 98','kiel|holstein kiel','furth|greuther furth|spvgg greuther furth','kaiserslautern|1 fc kaiserslautern','elversberg|sv elversberg|sv 07 elversberg|sv elversberg 07','preussen munster|munster|sc preussen munster|preuen munster|sc preuen munster','dresden|dynamo dresden|sg dynamo dresden','man united|manchester united|man utd','man city|manchester city','newcastle|newcastle united','wolves|wolverhampton|wolverhampton wanderers','tottenham|tottenham hotspur|spurs','brighton|brighton and hove albion|brighton hove albion','west ham|west ham united','nottingham forest|nott m forest|nottm forest','leeds|leeds united','sunderland|sunderland afc','bournemouth|afc bournemouth','paris sg|psg|paris saint germain','inter|inter milan|internazionale','milan|ac milan','roma|as roma','verona|hellas verona','real madrid|real madrid cf','ath madrid|atletico madrid|atletico de madrid','ath bilbao|athletic bilbao|athletic club','betis|real betis','sociedad|real sociedad','celta|celta vigo|rc celta','barcelona|fc barcelona','espanyol|rcd espanyol']
 TEAM_GROUPS += ['heidenheim|1 fc heidenheim|1 fc heidenheim 1846|fc heidenheim','osnabruck|vfl osnabruck','cottbus|energie cottbus|fc energie cottbus','saarbrucken|1 fc saarbrucken|fc saarbrucken','aachen|alemannia aachen','ingolstadt|fc ingolstadt|fc ingolstadt 04','rostock|hansa rostock|fc hansa rostock','regensburg|jahn regensburg|ssv jahn regensburg','duisburg|msv duisburg','mannheim|waldhof mannheim|sv waldhof mannheim','wehen|wehen wiesbaden|sv wehen wiesbaden','essen|rot weiss essen|rotweiss essen','verl|sc verl','havelse|tsv havelse','meppen|sv meppen','wurzburger kickers|fc wurzburger kickers','sonnenhof grossaspach|sg sonnenhof grossaspach|sonnenhof groaspach|sg sonnenhof groaspach','viktoria koln|fc viktoria koln','fortuna koln|sc fortuna koln','hoffenheim ii|tsg hoffenheim ii|tsg 1899 hoffenheim ii','stuttgart ii|vfb stuttgart ii','red star belgrade|fk crvena zvezda|crvena zvezda','copenhagen|fc copenhagen|fc kopenhagen|fc kobenhavn','braga|sc braga|sporting braga','hearts|heart of midlothian','midtjylland|fc midtjylland','nordsjaelland|fc nordsjaelland','lugano|fc lugano','gent|kaa gent','alaves|deportivo alaves','ipswich|ipswich town','coventry|coventry city','hull|hull city','malaga|malaga cf','racing santander|real racing club','deportivo la coruna|rc deportivo la coruna|deportivo de la coruna','twente|fc twente','monaco|as monaco','napoli|ssc napoli','juventus|juventus turin','fiorentina|acf fiorentina']
 TEAM_GROUPS += ['bayern munich ii|fc bayern munchen ii|bayern munchen ii','borussia dortmund ii|dortmund ii|bvb ii','sc freiburg ii|freiburg ii','hannover ii|hannover 96 ii','1860 munich|1860 munchen|tsv 1860 munchen','unterhaching|spvgg unterhaching','viktoria berlin|fc viktoria 1889 berlin','hallescher fc','zwickau|fsv zwickau','chemnitzer fc|chemnitz','kickers offenbach|offenbacher kickers','kickers emden|bsv kickers emden']
 TEAM_GROUPS += ['crystal palace|crystal palace fc','arsenal|arsenal fc','chelsea|chelsea fc','liverpool|liverpool fc','everton|everton fc','fulham|fulham fc','brentford|brentford fc','aston villa|aston villa fc','burnley|burnley fc','leicester|leicester city','southampton|southampton fc','real valladolid|valladolid','rayo vallecano|rayo vallecano de madrid','real zaragoza|zaragoza','osasuna|ca osasuna','getafe|getafe cf','elche|elche cf','levante|levante ud','villarreal|villarreal cf','sevilla|sevilla fc','valencia|valencia cf','las palmas|ud las palmas','leganes|cd leganes','mallorca|rcd mallorca','girona|girona fc','cagliari|cagliari calcio','bologna|bologna fc','atalanta|atalanta bc','genoa|genoa cfc','torino|torino fc','udinese|udinese calcio','lazio|ss lazio','lecce|us lecce','parma|parma calcio','sassuolo|us sassuolo','venezia|venezia fc','monza|ac monza','como|como 1907','frosinone|frosinone calcio','marseille|olympique marseille','lyon|olympique lyonnais','lille|losc lille','nice|ogc nice','rennes|stade rennais','lens|rc lens','nantes|fc nantes','toulouse|toulouse fc','strasbourg|rc strasbourg','brest|stade brestois','reims|stade de reims','le havre|le havre ac','angers|angers sco','auxerre|aj auxerre','lorient|fc lorient','metz|fc metz','st etienne|as saint etienne|saint etienne','montpellier|montpellier hsc','bordeaux|girondins de bordeaux']
+TEAM_GROUPS += ['nurnberg|nuremberg|1 fc nurnberg|fc nurnberg','kaiserslautern|1 fc kaiserslautern|fc kaiserslautern','magdeburg|1 fc magdeburg|fc magdeburg','carl zeiss jena|fc carl zeiss jena','lens|rc lens|racing club de lens','brest|stade brestois|stade brestois 29','marseille|olympique marseille|olympique de marseille','rennes|stade rennais|stade rennais fc|stade rennais fc 1901','monaco|as monaco|as monaco fc','lille|losc lille|lille osc','strasbourg|rc strasbourg|rc strasbourg alsace','paris sg|psg|paris saint germain|paris saint germain fc','troyes|es troyes ac|estac troyes','le mans|le mans fc','paris fc|paris football club']
 TEAM={norm(a):norm(group.split('|')[0]) for group in TEAM_GROUPS for a in group.split('|')}
 def team(s): return TEAM.get(norm(s),norm(s))
 
@@ -41,12 +43,28 @@ def observe_club(source,name,ident=None):
     if not name: return
     k=team(name); CLUB_OBS[k].add((source,str(name),str(ident) if ident is not None else ''))
     if ident is not None: CLUB_ID_NAMES[(source,str(ident))].add(k)
+# Two exact club names with two historical OpenLigaDB IDs, observed in the 6.1 registry.
+# These IDs are not merged globally or used as aliases for any other club.
+OL_ID_VARIANTS={'borussia dortmund ii':{'187','1714'},'wurzburger kickers':{'398','4437'}}
+def same_name_ids_ok(source,name,ids):
+    return source=='OpenLigaDB' and set(ids)<=OL_ID_VARIANTS.get(name,set())
+
+def source_conflicts(reg):
+    blocked=defaultdict(set)
+    for c in reg.get('conflicts',[]):
+        if c['source']!='Wettbewerbsabgleich': blocked[c['source']].update(team(n) for n in c['names'])
+    return blocked
+
+def row_conflicted(r,blocked):
+    names={team(r['home']),team(r['away'])}
+    return len(names)!=2 or bool(names & blocked.get(r.get('data_source',''),set()))
+
 def club_registry():
     conflicts=[{'source':a,'id':b,'names':sorted(v)} for (a,b),v in CLUB_ID_NAMES.items() if len(v)>1]
     by_name=defaultdict(set)
     for (source,ident),names in CLUB_ID_NAMES.items():
         for name in names: by_name[(source,name)].add(ident)
-    conflicts.extend({'source':a,'id':None,'names':[b]} for (a,b),v in by_name.items() if len(v)>1)
+    conflicts.extend({'source':a,'id':None,'names':[b]} for (a,b),v in by_name.items() if len(v)>1 and not same_name_ids_ok(a,b,v))
     return {'version':1,'clubs':{club_id(k):{'canonical':k,'observations':[{'source':a,'name':b,'id':(c or None) if a in ('OpenLigaDB','PitchAPI') else None} for a,b,c in sorted(v)]} for k,v in sorted(CLUB_OBS.items())},'conflicts':[{'source':c['source'],'id':c['id'] if c['source'] in ('OpenLigaDB','PitchAPI') else None,'names':c['names']} for c in conflicts]}
 
 def utc(s): return pd.to_datetime(s,utc=True,errors='coerce')
@@ -75,7 +93,7 @@ def fetch(url,ttl=86400):
     file=DATA/(hashlib.sha256(url.encode()).hexdigest()+'.cache')
     if file.exists() and time.time()-file.stat().st_mtime<ttl: return file.read_bytes(),False
     try:
-        r=requests.get(url,timeout=(8,30),headers={'User-Agent':'FairOdds research/6.1'}); r.raise_for_status()
+        r=requests.get(url,timeout=(8,30),headers={'User-Agent':'FairOdds research/6.2'}); r.raise_for_status()
         if len(r.content)>40_000_000: raise ValueError('Datei zu gross')
         if not r.content: raise ValueError('Leere Antwort')
         # Do not replace good cache with an HTML error page.
@@ -99,7 +117,7 @@ def football_rows(raw,league):
         # Historical pre-closing quote snapshot, not closing-line columns PSC*.
         observe_club('Football-Data',r['HomeTeam']); observe_club('Football-Data',r['AwayTeam'])
         market=odds_prob([num(r.get('PS'+k)) for k in 'HDA'])
-        rows.append(dict(league=league,date=date.normalize(),home=r['HomeTeam'],away=r['AwayTeam'],hg=hg,ag=ag,market=market,hs=num(r.get('HS')),as_=num(r.get('AS')),hst=num(r.get('HST')),ast=num(r.get('AST')),xh=np.nan,xa=np.nan))
+        rows.append(dict(data_source='Football-Data',league=league,date=date.normalize(),home=r['HomeTeam'],away=r['AwayTeam'],hg=hg,ag=ag,market=market,hs=num(r.get('HS')),as_=num(r.get('AS')),hst=num(r.get('HST')),ast=num(r.get('AST')),xh=np.nan,xa=np.nan))
     return rows
 
 def openliga(raw,league):
@@ -108,12 +126,12 @@ def openliga(raw,league):
         date=utc(m.get('matchDateTimeUTC')); h=(m.get('team1') or {}).get('teamName'); a=(m.get('team2') or {}).get('teamName'); rnd=(m.get('group') or {}).get('groupOrderID')
         if pd.isna(date) or not h or not a: continue
         observe_club('OpenLigaDB',h,(m.get('team1') or {}).get('teamId')); observe_club('OpenLigaDB',a,(m.get('team2') or {}).get('teamId'))
-        fixtures.append(dict(league=league,kickoff=date,home=h,away=a,round=rnd,finished=m.get('matchIsFinished') is True,market=None))
+        fixtures.append(dict(data_source='OpenLigaDB',league=league,kickoff=date,home=h,away=a,round=rnd,finished=m.get('matchIsFinished') is True,market=None))
         if m.get('matchIsFinished') is not True: continue
         final=[x for x in m.get('matchResults',[]) if x.get('resultTypeID')==2]
         if len(final)!=1: continue
         hg,ag=num(final[0].get('pointsTeam1')),num(final[0].get('pointsTeam2'))
-        if np.isfinite([hg,ag]).all() and min(hg,ag)>=0: out.append(dict(league=league,date=date.normalize(),home=h,away=a,hg=hg,ag=ag,market=None,hs=np.nan,as_=np.nan,hst=np.nan,ast=np.nan,xh=np.nan,xa=np.nan))
+        if np.isfinite([hg,ag]).all() and min(hg,ag)>=0: out.append(dict(data_source='OpenLigaDB',league=league,date=date.normalize(),home=h,away=a,hg=hg,ag=ag,market=None,hs=np.nan,as_=np.nan,hst=np.nan,ast=np.nan,xh=np.nan,xa=np.nan))
     return out,fixtures
 
 def xg_index(raw):
@@ -247,7 +265,7 @@ def train(rows,target=None,prepared=None):
 CUPS={'DFB-Pokal','Champions League','Europa League','Conference League'}
 PITCH_COUNTRIES={'Bundesliga':'Germany','2. Bundesliga':'Germany','3. Liga':'Germany','DFB-Pokal':'Germany','Premier League':'England','Serie A':'Italy','La Liga':'Spain','Ligue 1':'France'}
 APISPORT_IDS={'DFB-Pokal':81,'Champions League':2,'Europa League':3,'Conference League':848}
-PITCH_NAMES={'DFB-Pokal':['dfb pokal','dfb cup','germany dfb pokal'],'Champions League':['champions league','uefa champions league'],'Europa League':['europa league','uefa europa league'],'Conference League':['conference league','uefa conference league','uefa europa conference league','europa conference league']}
+PITCH_NAMES={'2. Bundesliga':['2 bundesliga','bundesliga 2','2nd bundesliga'],'3. Liga':['3 liga','3rd liga'],'La Liga':['la liga','laliga','primera division'],'Ligue 1':['ligue 1','ligue 1 mcdonald s'],'DFB-Pokal':['dfb pokal','dfb cup','germany dfb pokal'],'Champions League':['champions league','uefa champions league'],'Europa League':['europa league','uefa europa league'],'Conference League':['conference league','uefa conference league','uefa europa conference league','europa conference league']}
 PITCH_BASE='https://api.pitchapi.dev/v1'
 PITCH_KEY='PITCHAPI_KEY'
 SPORT_KEY='APISPORTS_KEY'
@@ -267,7 +285,7 @@ class OptionalFeed:
         if self.stopped or self.used>=self.limit or time.monotonic()>self.deadline: raise RuntimeError('Abrufgrenze erreicht')
         self.used+=1
         try:
-            r=requests.get(self.base+path,params=params or {},headers={self.header:self.key,'User-Agent':'FairOdds research/6.1'},timeout=(5,15),allow_redirects=False)
+            r=requests.get(self.base+path,params=params or {},headers={self.header:self.key,'User-Agent':'FairOdds research/6.2'},timeout=(5,15),allow_redirects=False)
         except requests.RequestException:
             raise RuntimeError('Netzwerkfehler') from None
         if r.status_code in (401,429): self.stopped=True
@@ -289,12 +307,14 @@ def pitch_catalog(j):
     for l in LEAGUES:
         names={norm(x) for x in PITCH_NAMES.get(l,[l])}
         want=PITCH_COUNTRIES.get(l)
+        codes={'Germany':{'de','deu','ger','germany'},'England':{'gb eng','eng','en','england'},'Italy':{'it','ita','italy'},'Spain':{'es','esp','spain'},'France':{'fr','fra','france'}}
         cand=[]
         for q in leagues:
             if not isinstance(q,dict) or norm(q.get('name')) not in names: continue
-            country=q.get('country'); country=country.get('name') if isinstance(country,dict) else country
-            if want and norm(country)!=norm(want): continue
-            if not want and country and norm(country) not in ('europe','world','international','uefa'): continue
+            country=q.get('country'); country=country.get('name') or country.get('code') if isinstance(country,dict) else country
+            vals={norm(x) for x in (country,q.get('country_code')) if x}
+            if want and not (vals & codes[want]): continue
+            if not want and vals and not (vals & {'europe','world','international','uefa','eu','int','eur','worldwide'}): continue
             if isinstance(q.get('id'),str) and re.fullmatch(r'l_[A-Za-z0-9]+',q['id']): cand.append(q['id'])
         if len(set(cand))==1: out[l]=cand[0]
     return out
@@ -310,7 +330,7 @@ def pitch_match(q,l):
         # Do not infer the result from the documented final score, which may include extra time.
         gh,ga=np.nan,np.nan
     else: gh,ga=num(q.get('score_home')),num(q.get('score_away'))
-    return dict(league=l,id=mid,home=h['name'],away=a['name'],hi=str(h['id']),ai=str(a['id']),kickoff=date,round=rnd,status=status,finished=status=='finished',market=None,hg=gh,ag=ga)
+    return dict(data_source='PitchAPI',league=l,id=mid,home=h['name'],away=a['name'],hi=str(h['id']),ai=str(a['id']),kickoff=date,round=rnd,status=status,finished=status=='finished',market=None,hg=gh,ag=ga)
 
 def pitch_shots(j,h,a):
     data=pitch_data(j); groups=data.get('periods',[]); shots=[]; seen=set()
@@ -393,7 +413,7 @@ def append_api_cups(rows,errors):
                     fi=q.get('fixture') or {}; st=(fi.get('status') or {}).get('short'); date=utc(fi.get('date')); te=q.get('teams') or {}; h=(te.get('home') or {}).get('name'); a=(te.get('away') or {}).get('name'); ft=(q.get('score') or {}).get('fulltime') or {}; gh,ga=num(ft.get('home')),num(ft.get('away'))
                     if st not in ('FT','AET','PEN') or pd.isna(date) or date>=now().normalize() or not h or not a or not np.isfinite([gh,ga]).all() or min(gh,ga)<0: continue
                     observe_club('API-Football',h,(te.get('home') or {}).get('id')); observe_club('API-Football',a,(te.get('away') or {}).get('id'))
-                    rows[l].append(dict(league=l,date=date.normalize(),home=h,away=a,hg=gh,ag=ga,market=None,hs=np.nan,as_=np.nan,hst=np.nan,ast=np.nan,xh=np.nan,xa=np.nan))
+                    rows[l].append(dict(data_source='API-Football',league=l,date=date.normalize(),home=h,away=a,hg=gh,ag=ga,market=None,hs=np.nan,as_=np.nan,hst=np.nan,ast=np.nan,xh=np.nan,xa=np.nan))
             except Exception as e: errors.append(f'{l} API-Football {season}: {type(e).__name__}')
 
 def pitch_training(rows,errors):
@@ -407,10 +427,13 @@ def pitch_training(rows,errors):
         for year in (current-1,current):
             try: allm.extend(pitch_list(f,l,cat[l],year,ttl=21600 if year==current else 7*86400))
             except Exception as e: errors.append(f'{l} PitchAPI {year}: {type(e).__name__}')
+    allm=[m for m in allm if not row_conflicted(m,source_conflicts(club_registry()))]
     # Exact canonical team/date/score match only, no fuzzy cross-competition joins.
     ix=defaultdict(list)
+    blocked=source_conflicts(club_registry())
     for l,rr in rows.items():
-        for r in rr: ix[(l,r['date'].date(),team(r['home']),team(r['away']))].append(r)
+        for r in rr:
+            if not row_conflicted(r,blocked): ix[(l,r['date'].date(),team(r['home']),team(r['away']))].append(r)
     pool=[]
     for m in allm:
         if not m['finished'] or m['kickoff']>=now().normalize(): continue
@@ -421,7 +444,7 @@ def pitch_training(rows,errors):
             if m['league'] not in CUPS: continue
             if any(k2[0]==m['league'] and k2[1]==m['kickoff'].date() and (k2[2]==k[2] or k2[3]==k[3]) for k2 in ix): continue
             # Missing domestic market/shot statistics stay missing. Cup scores require explicit regulation fields.
-            l=m['league']; r=dict(league=l,date=m['kickoff'].normalize(),home=m['home'],away=m['away'],hg=m['hg'],ag=m['ag'],market=None,hs=np.nan,as_=np.nan,hst=np.nan,ast=np.nan,xh=np.nan,xa=np.nan); rows[l].append(r); ix[k]=[r]; match=[r]
+            l=m['league']; r=dict(data_source='PitchAPI',league=l,date=m['kickoff'].normalize(),home=m['home'],away=m['away'],hg=m['hg'],ag=m['ag'],market=None,hs=np.nan,as_=np.nan,hst=np.nan,ast=np.nan,xh=np.nan,xa=np.nan); rows[l].append(r); ix[k]=[r]; match=[r]
         if len(match)==1 and (m['league'] in CUPS or (match[0]['hg'],match[0]['ag'])==(m['hg'],m['ag'])): pool.append((m,match[0]))
     # Across all leagues, recent match samples; historical enrichment grows with cached data.
     # Limit new requests per daily run, while reusing all successfully cached detail files.
@@ -470,8 +493,8 @@ def pitch_training(rows,errors):
     schedule={}
     for l in LEAGUES:
         ms=[m for m in allm if m['league']==l and season_year(m['kickoff'])==current and m['status'] in ('not_started','started','finished')]
-        if ms and all(m['round'] is not None for m in ms):
-            schedule[l]=[dict(league=l,kickoff=m['kickoff'],home=m['home'],away=m['away'],round=m['round'],finished=m['finished'],market=None) for m in ms]
+        if ms:
+            schedule[l]=[dict(data_source='PitchAPI',league=l,kickoff=m['kickoff'],home=m['home'],away=m['away'],round=m['round'],finished=m['finished'],market=None) for m in ms]
     return extra,schedule
 
 def lineup_vector(li,players):
@@ -513,6 +536,8 @@ def live_context(obj,fixtures,errors):
         if not nearby: continue
         try: ls=pitch_list(f,l,ident,season_year(t),ttl=0)
         except Exception: errors.append(l+': PitchAPI Aufstellungen nicht verfügbar'); continue
+        blocked=source_conflicts(club_registry())
+        ls=[m for m in ls if not row_conflicted(m,blocked)]
         for r in sorted(nearby,key=lambda r:r['kickoff']):
             candidates=[m for m in ls if m['status']=='not_started' and team(m['home'])==team(r['home']) and team(m['away'])==team(r['away']) and abs((m['kickoff']-r['kickoff']).total_seconds())<=3600]
             if len(candidates)!=1 or f.used>=f.limit: continue
@@ -548,7 +573,7 @@ def pro_event(e,l):
             # Require explicit normal-time totals; no shootout or extra-time totals as labels.
             gh,ga=num(hs.get('normaltime')),num(aw.get('normaltime'))
         else: gh,ga=num(hs.get('normaltime',hs.get('current'))),num(aw.get('normaltime',aw.get('current')))
-    return dict(league=l,id=ident,home=h['name'],away=a['name'],kickoff=t,round=rnd,status=st,finished=st=='finished',market=None,hg=gh,ag=ga)
+    return dict(data_source='SportsAPI Pro',league=l,id=ident,home=h['name'],away=a['name'],kickoff=t,round=rnd,status=st,finished=st=='finished',market=None,hg=gh,ag=ga)
 
 def pro_missing(j):
     d=pro_body(j); result=[]
@@ -582,13 +607,15 @@ def pro_training(rows,errors):
             counts[l]=sum(m['league']==l for m in events)
         except Exception as e: errors.append(l+': SportsAPI Pro '+type(e).__name__)
     # Use these event rows for current cup outcomes and result settlement; do not override existing matching outcomes.
+    blocked=source_conflicts(club_registry())
     for m in events:
+        if row_conflicted(m,blocked): continue
         l=m['league']
         if m['finished'] and m['kickoff']<t.normalize() and np.isfinite([m['hg'],m['ag']]).all() and min(m['hg'],m['ag'])>=0:
             k=(m['kickoff'].date(),team(m['home']),team(m['away']))
-            existing=[r for r in rows[l] if (r['date'].date(),team(r['home']),team(r['away']))==k]
+            existing=[r for r in rows[l] if not row_conflicted(r,blocked) and (r['date'].date(),team(r['home']),team(r['away']))==k]
             if not existing and l in CUPS:
-                rows[l].append(dict(league=l,date=m['kickoff'].normalize(),home=m['home'],away=m['away'],hg=m['hg'],ag=m['ag'],market=None,hs=np.nan,as_=np.nan,hst=np.nan,ast=np.nan,xh=np.nan,xa=np.nan))
+                rows[l].append(dict(data_source='SportsAPI Pro',league=l,date=m['kickoff'].normalize(),home=m['home'],away=m['away'],hg=m['hg'],ag=m['ag'],market=None,hs=np.nan,as_=np.nan,hst=np.nan,ast=np.nan,xh=np.nan,xa=np.nan))
             elif any((r['hg'],r['ag'])!=(m['hg'],m['ag']) for r in existing): errors.append(l+': abweichendes Ergebnis; zusätzlicher Datensatz nicht übernommen')
         if m['status']=='notstarted' and t<m['kickoff']<=t+pd.Timedelta(hours=36): all_upcoming.append(m)
     missing={}; checked=set()
@@ -642,9 +669,12 @@ def collect(years=10):
     pro_extra,_=pro_training(rows,errors)
     extra,pitch_schedule=pitch_training(rows,errors)
     extra.update(pro_extra)
+    blocked=source_conflicts(club_registry())
     for l,rr in rows.items():
         unique={}
-        for r in rr: unique.setdefault((r['date'],team(r['home']),team(r['away'])),r)
+        for r in rr:
+            if row_conflicted(r,blocked): continue
+            unique.setdefault((r['date'],team(r['home']),team(r['away'])),r)
         rows[l]=list(unique.values())
     for l,fx in pitch_schedule.items():
         if l not in GER and fx: schedule[l]=fx
@@ -655,7 +685,9 @@ def refresh_training(years=10):
     path=DATA/'models.joblib'
     if path.exists(): old=joblib.load(path).get('models',{})
     models={}
-    registry=merge_registry(read_registry(),club_registry())
+    current_registry=club_registry()
+    registry=merge_registry(read_registry(),current_registry)
+    registry['conflicts']=current_registry['conflicts']
     countries={'Bundesliga':'DE','2. Bundesliga':'DE','3. Liga':'DE','Premier League':'GB-ENG','Serie A':'IT','La Liga':'ES','Ligue 1':'FR'}
     memberships=defaultdict(set)
     for l,rr in rows.items():
@@ -663,12 +695,14 @@ def refresh_training(years=10):
             for r in rr:
                 for name in (r['home'],r['away']): memberships[team(name)].add(countries[l])
     registry['conflicts'].extend({'source':'Wettbewerbsabgleich','id':None,'names':[n]} for n,cs in memberships.items() if len(cs)>1)
-    ambiguous={team(n) for c in registry.get('conflicts',[]) for n in c['names']}
-    if ambiguous: errors.append('Vereinsregister: mehrdeutige Anbieter-ID; übergreifende Prognosen für diese Vereine gesperrt')
-    all_rows=sorted([r for rr in rows.values() for r in rr if not ({team(r['home']),team(r['away'])}&ambiguous)],key=lambda r:r['date'])
+    ambiguous={team(n) for c in registry.get('conflicts',[]) if c['source']=='Wettbewerbsabgleich' for n in c['names']}
+    blocked=source_conflicts(registry)
+    def valid(r): return not row_conflicted(r,blocked) and not ({team(r['home']),team(r['away'])}&ambiguous)
+    if registry['conflicts']: errors.append('Vereinsregister: Konflikte werden quellenbezogen geprüft; länderübergreifende Identitätskonflikte bleiben gesperrt')
+    all_rows=sorted([r for rr in rows.values() for r in rr if valid(r)],key=lambda r:r['date'])
     shared=feature_set(all_rows,shared=True)
     for l,rr in rows.items():
-        rr=[r for r in rr if not ({team(r['home']),team(r['away'])}&ambiguous)]
+        rr=[r for r in rr if valid(r)]
         print(f'{l}: {len(rr)} Spiele',flush=True)
         try:
             # Never replace a complete archive by a much smaller partial fetch.
@@ -690,7 +724,7 @@ def refresh_training(years=10):
                 models[l]=m
         except Exception as e: errors.append(f'{l}: Training {type(e).__name__}')
     for l,m in old.items(): models.setdefault(l,m)
-    obj={'models':models,'schedule':schedules,'errors':errors,'trained':now().isoformat(),'results':recent_results({l:[r for r in rr if not ({team(r['home']),team(r['away'])}&ambiguous)] for l,rr in rows.items()}),'extra':extra,'registry':registry}
+    obj={'models':models,'schedule':schedules,'errors':errors,'trained':now().isoformat(),'results':recent_results({l:[r for r in rr if valid(r)] for l,rr in rows.items()}),'extra':extra,'registry':registry}
     temp=path.with_suffix('.tmp'); joblib.dump(obj,temp); temp.replace(path)
     return obj
 
@@ -706,40 +740,111 @@ def live_feed():
         out.append(dict(league=l,kickoff=t,home=h,away=a,market=p,round=None,finished=False))
     return out,stale
 
+OPEN_SCHEDULE={'Premier League':('en.1','Europe/London'),'Serie A':('it.1','Europe/Rome'),'La Liga':('es.1','Europe/Madrid'),'Ligue 1':('fr.1','Europe/Paris'),'Bundesliga':('de.1','Europe/Berlin'),'2. Bundesliga':('de.2','Europe/Berlin'),'3. Liga':('de.3','Europe/Berlin')}
+
+def openfootball_schedule(raw,l):
+    out=[]; zone=OPEN_SCHEDULE[l][1]; obj=json.loads(raw)
+    if not isinstance(obj.get('matches'),list): raise ValueError('OpenFootball Spielplanformat')
+    for m in obj['matches']:
+        h,a=m.get('team1'),m.get('team2'); day=m.get('date'); clock=m.get('time')
+        if not h or not a or not isinstance(day,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',day): continue
+        unknown=not isinstance(clock,str) or not re.fullmatch(r'\d{1,2}:\d{2}',clock)
+        try: kick=pd.Timestamp(day+(' 00:00' if unknown else ' '+clock)).tz_localize(zone,ambiguous='raise',nonexistent='raise').tz_convert('UTC')
+        except (ValueError,TypeError): continue
+        score=m.get('score') or {}; finished=isinstance(score.get('ft'),list) and len(score['ft'])==2
+        observe_club('OpenFootball',h); observe_club('OpenFootball',a)
+        out.append(dict(data_source='OpenFootball',league=l,kickoff=kick,fixture_date=day,kickoff_unknown=unknown,home=h,away=a,round=m.get('round'),finished=finished,market=None))
+    return out
+
+def get_open_schedule(l,t,errors):
+    code,_=OPEN_SCHEDULE[l]; y=season_year(t); season=f'{y}-{(y+1)%100:02d}'
+    try:
+        raw,stale=fetch(f'https://raw.githubusercontent.com/openfootball/football.json/master/{season}/{code}.json',86400)
+        if stale: errors.append(l+': OpenFootball Spielplan aus älterem Cache')
+        return openfootball_schedule(raw,l)
+    except Exception: errors.append(l+': OpenFootball Spielplan nicht verfügbar'); return []
+
+def fixture_day(r):
+    zone=OPEN_SCHEDULE.get(r['league'],('', 'Europe/Berlin'))[1]
+    return r.get('fixture_date') or str(r['kickoff'].tz_convert(zone).date())
+
+def same_fixture(a,b):
+    if team(a['home'])!=team(b['home']) or team(a['away'])!=team(b['away']): return False
+    if a.get('kickoff_unknown') or b.get('kickoff_unknown'): return fixture_day(a)==fixture_day(b)
+    return abs((a['kickoff']-b['kickoff']).total_seconds())<21600
+
+def usable_fixture(r,t):
+    if r.get('finished'): return False
+    if r.get('kickoff_unknown'):
+        zone=OPEN_SCHEDULE.get(r['league'],('', 'Europe/Berlin'))[1]
+        return fixture_day(r)>str(t.tz_convert(zone).date())
+    return r['kickoff']>t
+
+def fill_domestic_schedule(primary,backup,t):
+    if not any(usable_fixture(r,t) for r in primary): return backup or primary
+    # A primary schedule with a missing game may be complemented by a distinct, exact known pair.
+    # Use only domestic leagues (one home/away pairing per season), not knockout competitions.
+    known={team(r[k]) for r in primary for k in ('home','away')}
+    pairs={(team(r['home']),team(r['away'])) for r in primary}
+    out=list(primary)
+    for r in backup:
+        h,a=team(r['home']),team(r['away'])
+        if not usable_fixture(r,t) or h==a or not {h,a}<=known or (h,a) in pairs: continue
+        # Possible rescheduling or duplicate aliases: don't create two matches of a club within 36 hours.
+        if any(usable_fixture(z,t) and abs((z['kickoff']-r['kickoff']).total_seconds())<36*3600 and {h,a}&{team(z['home']),team(z['away'])} for z in out): continue
+        z=r.copy()
+        # Normalize numeric round labels only when primary uses numeric rounds.
+        if isinstance(z.get('round'),str) and re.fullmatch(r'Matchday \d+',z['round']) and any(isinstance(v.get('round'),(int,np.integer)) for v in primary): z['round']=int(z['round'].split()[-1])
+        out.append(z); pairs.add((h,a))
+    return out
+
 def select_fixtures(feed,schedule,t):
     allrows=[]
     for l in LEAGUES:
-        f=[r for r in feed if r['league']==l and r['kickoff']>t]
+        f=[r for r in feed if r['league']==l and usable_fixture(r,t)]
         official=schedule.get(l,[])
-        if official:
-            unplayed=[r for r in official if not r['finished'] and r['kickoff']>t]
-            for r in unplayed:
-                candidates=[s for s in f if team(s['home'])==team(r['home']) and team(s['away'])==team(r['away']) and abs((s['kickoff']-r['kickoff']).total_seconds())<21600]
-                r=r.copy(); r['market']=candidates[0]['market'] if len(candidates)==1 else None; r['market_match_count']=len(candidates); r['official']=True;
-                if not candidates:
-                    possible=[s for s in f if abs((s['kickoff']-r['kickoff']).total_seconds())<=900 and ((team(s['home'])==team(r['home'])) != (team(s['away'])==team(r['away'])))]
-                    if len(possible)==1: r['market_alias_hint']=possible[0]['home']+' – '+possible[0]['away']
-                allrows.append(r)
-            # Retain unmatched feed rows only if no matching official team/date pair; flag them.
-            for r in f:
-                if not any(team(s['home'])==team(r['home']) and team(s['away'])==team(r['away']) and abs((s['kickoff']-r['kickoff']).total_seconds())<21600 for s in unplayed):
-                    # avoid duplicates on same kickoff when alias not known; no speculative joins.
-                    pass
-        else: allrows.extend({**r,'official':False} for r in f)
-    # Identify official round from earliest active or future fixture, otherwise time grouping.
-    for l in LEAGUES:
-        group=sorted([r for r in allrows if r['league']==l],key=lambda r:r['kickoff']); seen=set(); first=None; last=None
-        if schedule.get(l):
-            active=[r for r in schedule[l] if not r['finished'] and t-pd.Timedelta(hours=4)<r['kickoff']<=t]
-            rnd=(min(active,key=lambda r:r['kickoff']) if active else group[0])['round'] if (active or group) else None
-            for r in group: r['current']=r['round']==rnd
+        unplayed=[r for r in official if usable_fixture(r,t)]
+        group=[]
+        for r in unplayed:
+            if any(same_fixture(r,z) for z in group): continue
+            r=r.copy(); candidates=[z for z in f if same_fixture(z,r)]
+            r['market']=candidates[0]['market'] if len(candidates)==1 else None; r['market_match_count']=len(candidates); r['official']=True
+            if len(candidates)==1 and r.get('kickoff_unknown'):
+                r['kickoff']=candidates[0]['kickoff']; r['kickoff_unknown']=False
+            if not candidates:
+                possible=[z for z in f if fixture_day(z)==fixture_day(r) and ((team(z['home'])==team(r['home'])) != (team(z['away'])==team(r['away'])))]
+                if len(possible)==1: r['market_alias_hint']=possible[0]['home']+' – '+possible[0]['away']
+            group.append(r)
+        # Feed fallback even if the cached schedule contains only past matches.
+        # If any fixture is potentially the same game, retain the higher-priority schedule rather than guessing.
+        known_names={team(z[k]) for z in official for k in ('home','away')}
+        for r in f:
+            if any(same_fixture(r,z) for z in group): continue
+            if any(abs((r['kickoff']-z['kickoff']).total_seconds())<36*3600 and {team(r['home']),team(r['away'])}&{team(z['home']),team(z['away'])} for z in group): continue
+            # On the same day a higher-priority fixture with two unknown aliases may be a duplicate.
+            if any(fixture_day(r)==fixture_day(z) for z in unplayed) and not {team(r['home']),team(r['away'])}<=known_names: continue
+            group.append({**r,'official':False,'data_source':'TipsAudit'})
+        group.sort(key=lambda r:r['kickoff']); seen=set(); first=None; last=None; cut=False
+        active=[r for r in official if not r.get('finished') and not r.get('kickoff_unknown') and t-pd.Timedelta(hours=4)<r['kickoff']<=t]
+        earliest=min(active,key=lambda r:r['kickoff']) if active else (group[0] if group else {})
+        rnd=earliest.get('round')
+        if rnd is not None:
+            def round_key(v):
+                if l in OPEN_SCHEDULE:
+                    m=re.fullmatch(r'(?:matchday |round )?(\d+)',str(v).lower())
+                    if m: return int(m.group(1))
+                return v
+            key=round_key(rnd)
+            days=[fixture_day(r) for r in group if round_key(r.get('round'))==key]
+            for r in group:
+                r['current']=round_key(r.get('round'))==key or (r.get('round') is None and bool(days) and min(days)<=fixture_day(r)<=max(days))
         else:
-            cut=False
             for r in group:
                 h,a=team(r['home']),team(r['away']); k=r['kickoff']
                 if first is None: first=k
                 if last is not None and (k-last>pd.Timedelta(hours=36) or k-first>pd.Timedelta(days=5) or h in seen or a in seen): cut=True
                 r['current']=not cut; seen.update([h,a]); last=k
+        allrows.extend(group)
     return sorted(allrows,key=lambda r:r['kickoff'])
 
 def forecast(obj):
@@ -754,18 +859,43 @@ def forecast(obj):
             if fx: schedule[l]=fx
             if s: errors.append(l+': Spielplan veraltet')
         except Exception: errors.append(l+': Spielplan nicht erreichbar')
-    fixtures=select_fixtures(feed,schedule,t); rows=[]
-    context=live_context(obj,fixtures,errors)
-    registry=merge_registry(merge_registry(read_registry(),obj.get('registry',{})),club_registry())
-    ambiguous={team(n) for c in registry.get('conflicts',[]) for n in c['names']}
+    # Keep the existing primary feed when it contains future fixtures; otherwise use open public schedule data.
+    active_registry={'conflicts':obj.get('registry',{}).get('conflicts',[])+club_registry().get('conflicts',[])}
+    blocked=source_conflicts(active_registry)
+    for l in LEAGUES:
+        schedule[l]=[r for r in schedule.get(l,[]) if not row_conflicted(r,blocked)]
+        if l in OPEN_SCHEDULE:
+            # OpenLigaDB has complete German schedules when reachable. For other domestic leagues,
+            # also check the public fallback for gaps; do not depend on betting-market availability.
+            if l not in GER or not any(usable_fixture(r,t) for r in schedule[l]):
+                backup=get_open_schedule(l,t,errors)
+                if any(usable_fixture(r,t) for r in backup):
+                    before=sum(usable_fixture(r,t) for r in schedule[l])
+                    schedule[l]=fill_domestic_schedule(schedule[l],backup,t)
+                    after=sum(usable_fixture(r,t) for r in schedule[l])
+                    if after>before: errors.append(l+': Ersatzspielplan OpenFootball ('+str(after-before)+' zusätzliche Begegnungen)')
+    fixtures=select_fixtures([] if stale else feed,schedule,t); rows=[]
+    for l in LEAGUES:
+        if not any(r['league']==l for r in fixtures): errors.append(l+': Keine bevorstehenden Begegnungen in den verfügbaren Spielplanquellen; Spielpause oder Datenlücke möglich')
+    context=live_context(obj,[r for r in fixtures if not r.get('kickoff_unknown')],errors)
+    registry=merge_registry(read_registry(),merge_registry(obj.get('registry',{}),club_registry()))
+    registry['conflicts']=obj.get('registry',{}).get('conflicts',[])+club_registry().get('conflicts',[])
+    ambiguous={team(n) for c in registry.get('conflicts',[]) if c['source']=='Wettbewerbsabgleich' for n in c['names']}
+    live_blocked=source_conflicts(registry)
     for r in fixtures:
         m=obj.get('models',{}).get(r['league']); p=r['market'] if not stale else None; market=p; shadow=None; source='Marktreferenz (Rückfall)' if p is not None else 'Keine ausreichenden Daten'
         issues=[]; counts=[0,0]; scope=None
+        if r.get('kickoff_unknown'): issues.append('Anstoßzeit noch nicht bekannt; keine Live-Auswertung')
         if p is None:
             issues.append('Marktdaten veraltet' if stale else ('Mehrdeutige Marktdaten-Zuordnung' if r.get('market_match_count',0)>1 else 'Keine zugeordnete Marktreferenz'))
             if r.get('market_alias_hint'): issues.append('Möglicher Namensabgleich (ungeprüft): '+r['market_alias_hint'])
         if {team(r['home']),team(r['away'])}&ambiguous:
-            issues.append('Vereinszuordnung mehrdeutig (Anbieter-ID-Konflikt)'); m=None; p=None; market=None
+            issues.append('Vereinszuordnung mehrdeutig (länderübergreifender Identitätskonflikt)'); m=None; p=None; market=None
+        elif row_conflicted(r,live_blocked):
+            issues.append('Spielplanquelle mehrdeutig; Begegnung nicht sicher verknüpfbar'); m=None; p=None; market=None
+        else:
+            other=[a for a,names in live_blocked.items() if {team(r['home']),team(r['away'])}&names]
+            if other: issues.append('ID-Konflikt in anderer Quelle ('+', '.join(sorted(other))+'); eindeutige Daten bleiben nutzbar')
         if m:
             all_states=[m['state']]+[v.get('state',m['state']) for v in list(m['regimes'].values())+list(m.get('shared_fallback',{}).values())]
             counts=[max(st.t.get(club_id(r[x]),{}).get('games',0) for st in all_states) for x in ('home','away')]
@@ -793,12 +923,15 @@ def forecast(obj):
                 for name,n in zip((r['home'],r['away']),counts):
                     if n<5: issues.append(f'{name}: {n} historische Spiele zugeordnet (mind. 5 erforderlich; Vereinsname oder Datenabdeckung prüfen)')
             elif mode is None: issues.append('Kein validiertes Modell für diese Datenlage')
-        elif not ({team(r['home']),team(r['away'])}&ambiguous): issues.append('Kein validiertes Wettbewerbsmodell')
+        elif not ({team(r['home']),team(r['away'])}&ambiguous) and not row_conflicted(r,live_blocked): issues.append('Kein validiertes Wettbewerbsmodell')
         if p is None: source='Keine ausreichenden Daten: '+'; '.join(issues)
-        rows.append(dict(league=r['league'],home=r['home'],away=r['away'],kickoff=r['kickoff'].isoformat(),round=r['round'],official=r['official'],current=r['current'],p=p.tolist() if p is not None else None,market=market.tolist() if market is not None and not stale else None,shadow=shadow.tolist() if shadow is not None else None,context=context.get(archive_key(r['league'],r['kickoff'].date(),r['home'],r['away']),[None]*6),source=source,club_ids=[club_id(r['home']),club_id(r['away'])],historical_counts=counts,scope=scope,diagnostics=issues,market_available=market is not None))
+        rows.append(dict(league=r['league'],home=r['home'],away=r['away'],kickoff=r['kickoff'].isoformat(),round=r['round'],official=r['official'],current=r['current'],fixture_source=r.get('data_source',''),fixture_date=fixture_day(r),kickoff_unknown=bool(r.get('kickoff_unknown')),p=p.tolist() if p is not None else None,market=market.tolist() if market is not None and not stale else None,shadow=shadow.tolist() if shadow is not None else None,context=context.get(archive_key(r['league'],r['kickoff'].date(),r['home'],r['away']),[None]*6),source=source,club_ids=[club_id(r['home']),club_id(r['away'])],historical_counts=counts,scope=scope,diagnostics=issues,market_available=market is not None))
     report={l:{'n':m['n'],'xg_n':m['xg_n'],'last':m['last'],'regimes':{k:{kk:vv for kk,vv in v.items() if kk not in ('model','state')} for k,v in m['regimes'].items()}} for l,m in obj.get('models',{}).items()}
     finished_at=now()
     rows=[r for r in rows if utc(r['kickoff'])>finished_at]
+    for l in LEAGUES:
+        rr=[r for r in rows if r['league']==l and r['current']]
+        print(f'{l}: Spieltagsauswahl {len(rr)} Spiele, {sum(r["p"] is not None for r in rr)} Prognosen, {sum(r["kickoff_unknown"] for r in rr)} ohne genaue Anstoßzeit',flush=True)
     return {'updated':finished_at.isoformat(),'trained':obj.get('trained'),'rows':rows,'report':report,'errors':errors,'market_stale':stale,'extra_coverage':obj.get('extra',{}).get('counts',{}),'club_registry':registry,'optional_status':{'pitch':bool(os.getenv(PITCH_KEY)), 'cup':bool(os.getenv(SPORT_KEY)),'injury':bool(os.getenv(PRO_KEY))}}
 
 def json_scalar(x):
@@ -841,11 +974,12 @@ def merge_registry(old,new):
     by_name=defaultdict(set)
     for (source,ident),names in ids.items():
         for name in names: by_name[(source,name)].add(ident)
-    conflicts.extend({'source':a,'id':None,'names':[b]} for (a,b),v in by_name.items() if len(v)>1)
+    conflicts.extend({'source':a,'id':None,'names':[b]} for (a,b),v in by_name.items() if len(v)>1 and not same_name_ids_ok(a,b,v))
     for reg in (old,new):
         for c in reg.get('conflicts',[]):
             names=sorted({team(n) for n in c['names']})
             if len(c['names'])>1 and len(names)==1: continue
+            if c['source']=='OpenLigaDB' and len(names)==1 and names[0] in OL_ID_VARIANTS and not any(x['source']=='OpenLigaDB' and names[0] in x['names'] for x in conflicts): continue
             c={**c,'names':names}
             if c not in conflicts: conflicts.append(c)
     return {'version':1,'clubs':clubs,'conflicts':conflicts}
@@ -918,7 +1052,7 @@ def horizon_at(t,k):
 def apply_live_learning(payload,arc):
     t=utc(payload['updated']); entries=arc['predictions']; models,summary=learn_live(entries,t)
     for r in payload['rows']:
-        r['base']=r.get('p'); horizon=horizon_at(t,utc(r['kickoff']))
+        r['base']=r.get('p'); horizon=None if r.get('kickoff_unknown') else horizon_at(t,utc(r['kickoff']))
         if horizon is None or r['base'] is None: continue
         candidate=models.get((horizon,prob(r.get('market')) is not None)); x=calibration_features(r)
         if not candidate or x is None: continue
@@ -932,9 +1066,9 @@ def apply_live_learning(payload,arc):
 ARCHIVE=ROOT/'state'/'history.json'
 def update_archive(payload,results,path=ARCHIVE):
     # The first available forecast in the 1–24 h window is frozen; no retrospective replacement.
-    arc=json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'version':1,'source_attribution':'https://tipsaudit.com/ ; https://football-data.co.uk/ ; https://www.openligadb.de/ ; https://pitchapi.dev/ ; https://www.api-football.com/ ; https://sportsapipro.com/ ; https://touchlinewire.com/','predictions':{},'training':{}}
+    arc=json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'version':1,'source_attribution':'https://tipsaudit.com/ ; https://football-data.co.uk/ ; https://www.openligadb.de/ ; https://pitchapi.dev/ ; https://www.api-football.com/ ; https://sportsapipro.com/ ; https://touchlinewire.com/ ; https://github.com/openfootball/football.json','predictions':{},'training':{}}
     if arc.get('version')!=1: raise ValueError('Unbekannte Archivversion')
-    arc['source_attribution']='https://tipsaudit.com/ ; https://football-data.co.uk/ ; https://www.openligadb.de/ ; https://pitchapi.dev/ ; https://www.api-football.com/ ; https://sportsapipro.com/ ; https://touchlinewire.com/'
+    arc['source_attribution']='https://tipsaudit.com/ ; https://football-data.co.uk/ ; https://www.openligadb.de/ ; https://pitchapi.dev/ ; https://www.api-football.com/ ; https://sportsapipro.com/ ; https://touchlinewire.com/ ; https://github.com/openfootball/football.json'
     t=utc(payload['updated']); entries=arc['predictions']; history=arc['training']
     existing_keys={normalize_archive_key(k) for k in entries}
     try: payload=apply_live_learning(payload,arc)
@@ -942,7 +1076,7 @@ def update_archive(payload,results,path=ARCHIVE):
         payload['calibration']={}; payload.setdefault('errors',[]).append('Live-Kalibrierung derzeit nicht auswertbar')
     for r in payload['rows']:
         kick=utc(r['kickoff'])
-        if pd.isna(kick): continue
+        if pd.isna(kick) or r.get('kickoff_unknown'): continue
         horizon=horizon_at(t,kick)
         if horizon is None or payload.get('market_stale'): continue
         p=prob(r.get('p'))
@@ -981,11 +1115,11 @@ def update_archive(payload,results,path=ARCHIVE):
     payload['data_quality']={}
     reg=payload.pop('club_registry',{})
     # Persist only derived club identifiers and names/IDs from sources permitting redistribution; other source IDs stay in memory/cache-free model state.
-    public_reg={'version':1,'clubs':{k:{'canonical':v['canonical'],'observations':[o for o in v['observations'] if o['source'] in ('OpenLigaDB','Football-Data','PitchAPI','TipsAudit','xGMind')]} for k,v in reg.get('clubs',{}).items()},'conflicts':[{ 'source':c['source'],'names':c['names']} for c in reg.get('conflicts',[])]}
+    public_reg={'version':1,'clubs':{k:{'canonical':v['canonical'],'observations':[o for o in v['observations'] if o['source'] in ('OpenLigaDB','Football-Data','PitchAPI','TipsAudit','xGMind','OpenFootball')]} for k,v in reg.get('clubs',{}).items()},'conflicts':[{ 'source':c['source'],'names':c['names']} for c in reg.get('conflicts',[])]}
     atomic_json(ROOT/'state'/'clubs.json',public_reg)
     for l in LEAGUES:
         rr=[r for r in payload['rows'] if r['league']==l and r['current']]; rep=payload['report'].get(l,{})
-        payload['data_quality'][l]={'fixtures':len(rr),'quotes':sum(r.get('p') is not None for r in rr),'identified':sum(min(r.get('historical_counts',[0,0]))>=1 for r in rr),'history':sum(min(r.get('historical_counts',[0,0]))>=5 for r in rr),'market':sum(r.get('market_available',False) for r in rr),'lineups':sum(any(x is not None for x in r.get('context',[None]*8)[2:4]) for r in rr),'injuries':sum(any(x is not None for x in r.get('context',[None]*8)[4:6]) for r in rr),'ratings':sum(any(x is not None for x in r.get('context',[None]*8)[6:8]) for r in rr),'xg_n':rep.get('xg_n',0),'n':rep.get('n',0),'registry_clubs':len(reg.get('clubs',{})),'registry_conflicts':len({(c['source'],tuple(c['names'])) for c in reg.get('conflicts',[])})}
+        payload['data_quality'][l]={'fixtures':len(rr),'quotes':sum(r.get('p') is not None for r in rr),'identified':sum(min(r.get('historical_counts',[0,0]))>=1 for r in rr),'history':sum(min(r.get('historical_counts',[0,0]))>=5 for r in rr),'market':sum(r.get('market_available',False) for r in rr),'lineups':sum(any(x is not None for x in r.get('context',[None]*8)[2:4]) for r in rr),'injuries':sum(any(x is not None for x in r.get('context',[None]*8)[4:6]) for r in rr),'ratings':sum(any(x is not None for x in r.get('context',[None]*8)[6:8]) for r in rr),'xg_n':rep.get('xg_n',0),'n':rep.get('n',0),'fixture_sources':sorted({r.get('fixture_source','') for r in rr if r.get('fixture_source')}),'unknown_kickoffs':sum(r.get('kickoff_unknown',False) for r in rr),'registry_clubs':len(reg.get('clubs',{})),'registry_conflicts':len({(c['source'],tuple(c['names'])) for c in reg.get('conflicts',[])})}
     # No raw market probabilities in the website payload: it still displays one final prognosis.
     for r in payload['rows']:
         r['context_status']={'lineup': 'bestätigt' if r.get('context',[None]*6)[2:4]==[1,1] else 'prognostiziert/teilweise' if any(x is not None for x in r.get('context',[None]*6)[2:4]) else 'nicht verfügbar','injuries':any(x is not None for x in r.get('context',[None]*6)[4:6])}
@@ -1015,7 +1149,29 @@ def main():
         assert club_id('Borussia Dortmund II')!=club_id('Borussia Dortmund')
         assert np.isclose(prob([.2,.3,.5]).sum(),1)
         assert normalize_archive_key('Bundesliga|2020-01-01|sv 07 elversberg|hamburg|late')=='Bundesliga|2020-01-01|elversberg|hamburg|late'
-        print('FairOdds 6.1 selftest OK'); return
+        assert club_id('FC Nürnberg')==club_id('1. FC Nürnberg')
+        assert club_id('FC Magdeburg')==club_id('1. FC Magdeburg')
+        assert club_id('FC Kaiserslautern')==club_id('Kaiserslautern')
+        assert club_id('FC Carl Zeiss Jena')==club_id('Carl Zeiss Jena')
+        assert club_id('Paris FC')!=club_id('PSG')
+        assert same_name_ids_ok('OpenLigaDB','borussia dortmund ii',{'187','1714'})
+        assert not same_name_ids_ok('OpenLigaDB','borussia dortmund ii',{'187','9999'})
+        conflict=source_conflicts({'conflicts':[{'source':'API-Football','names':['nurnberg','another club']}]})
+        assert not row_conflicted({'home':'Nurnberg','away':'Hamburg','data_source':'Football-Data'},conflict)
+        assert row_conflicted({'home':'Nurnberg','away':'Hamburg','data_source':'API-Football'},conflict)
+        assert pitch_catalog({'data':{'leagues':[{'id':'l_abc','name':'Ligue 1','country_code':'FRA'},{'id':'l_wrong','name':'Ligue 1','country_code':'DZA'}]}})=={'Ligue 1':'l_abc'}
+        past={**fixture,'kickoff':d-pd.Timedelta(days=1),'finished':True}
+        assert select_fixtures(feed,{'Bundesliga':[past]},d)[0]['market'] is not None
+        raw=json.dumps({'matches':[{'round':'Matchday 15','date':'2027-01-02','team1':'Le Mans FC','team2':'Olympique Lyonnais'}]})
+        fr=openfootball_schedule(raw,'Ligue 1'); assert fr[0]['kickoff_unknown'] and fixture_day(fr[0])=='2027-01-02'
+        assert len(select_fixtures([],{'Ligue 1':fr},d))==1
+        market={**fr[0],'kickoff':pd.Timestamp('2027-01-02T18:00Z'),'kickoff_unknown':False,'market':np.array([.3,.3,.4])}
+        picked=select_fixtures([market],{'Ligue 1':fr},d); assert len(picked)==1 and not picked[0]['kickoff_unknown'] and picked[0]['kickoff']==market['kickoff']
+        prim=[{**fixture,'home':'Hamburg','away':'Elversberg','kickoff':d+pd.Timedelta(days=10)}]
+        backup=[{**fixture,'kickoff':d+pd.Timedelta(days=20)}]
+        assert len(fill_domestic_schedule(prim,backup,d))==2
+        assert len(fill_domestic_schedule(prim,[{**backup[0],'home':'HSV','away':'Elversberg'}],d))==1
+        print('FairOdds 6.2 selftest OK'); return
     if args.action=='train': publish(refresh_training(args.years))
     elif args.action=='refresh': publish(load())
     else:
