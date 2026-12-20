@@ -1,4 +1,4 @@
-"""FairOdds 6.4.1: chronological feature generation, model selection, live forecasts."""
+"""FairOdds 7.0: chronological feature generation, model selection, live forecasts."""
 from __future__ import annotations
 import argparse, csv, io, json, math, os, re, time, unicodedata, warnings
 from collections import defaultdict, deque
@@ -13,7 +13,7 @@ import requests, joblib
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression, PoissonRegressor
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier, VotingClassifier
 from sklearn.metrics import log_loss
 
@@ -162,7 +162,7 @@ def fetch(url,ttl=86400):
     file=DATA/(hashlib.sha256(url.encode()).hexdigest()+'.cache')
     if file.exists() and time.time()-file.stat().st_mtime<ttl: return file.read_bytes(),False
     try:
-        r=requests.get(url,timeout=(8,30),headers={'User-Agent':'FairOdds research/6.4.1'}); r.raise_for_status()
+        r=requests.get(url,timeout=(8,30),headers={'User-Agent':'FairOdds research/7.0'}); r.raise_for_status()
         if len(r.content)>40_000_000: raise ValueError('Datei zu gross')
         if not r.content: raise ValueError('Leere Antwort')
         # Do not replace good cache with an HTML error page.
@@ -302,53 +302,201 @@ def factory(name):
     if name.startswith('Logit'): return make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),StandardScaler(),LogisticRegression(C=float(name.split(':')[1]),max_iter=400))
     depth=int(name.split(':')[1]); return HistGradientBoostingClassifier(max_iter=100,max_leaf_nodes=depth,min_samples_leaf=35,l2_regularization=2,random_state=42,early_stopping=False)
 
+# FairOdds 7: finite, predeclared recipes; market is a benchmark, not a feature
+# that an unconstrained classifier may overwrite.
+SELECTION_GAIN=.005
+FOLD_TOLERANCE=.003
+MARKET_WEIGHTS=(.15,.30,.50,.65)
+BASE_RECIPES=('Prior','Elo','Poisson','Dixon-Coles','Logit:0.03','Logit:0.1','Boost:7','Boost:15','Forest:6','Forest:12','Ensemble:0.50')
+
+def normalize_matrix(p):
+    p=np.asarray(p,dtype=float)
+    if p.ndim!=2 or p.shape[1]!=3 or not np.isfinite(p).all(): raise ValueError('Ungültige Wahrscheinlichkeiten')
+    p=np.clip(p,1e-8,1.)
+    return p/p.sum(axis=1,keepdims=True)
+
+def temperature(p,T):
+    return normalize_matrix(np.exp(np.log(normalize_matrix(p))/T))
+
+def low_history_weight(X):
+    # First 16 columns per club; count indices 1 and 17. Reduce overconfidence
+    # with a fixed, declared ceiling when the evidence is limited.
+    games=np.minimum(X[:,1],X[:,17])
+    return np.clip(games/(games+12.),0,1)
+
 def metrics(y,p):
-    one=np.eye(3)[y]; return {'logloss':float(log_loss(y,p,labels=[0,1,2])),'brier':float(np.mean(np.sum((p-one)**2,axis=1))),'rps':float(np.mean(np.sum((np.cumsum(p,axis=1)[:,:2]-np.cumsum(one,axis=1)[:,:2])**2,axis=1)/2)),'n':int(len(y))}
+    y=np.asarray(y,dtype=int); p=normalize_matrix(p)
+    one=np.eye(3)[y]
+    # Classwise equal-width calibration error (descriptive, sample-size dependent).
+    total=0.
+    for i in range(3):
+        bins=np.minimum(9,np.floor(p[:,i]*10).astype(int))
+        for b in range(10):
+            mask=bins==b
+            if mask.any(): total+=mask.mean()*abs(p[mask,i].mean()-one[mask,i].mean())/3
+    return {'logloss':float(log_loss(y,p,labels=[0,1,2])),'brier':float(np.mean(np.sum((p-one)**2,axis=1))),'rps':float(np.mean(np.sum((np.cumsum(p,axis=1)[:,:2]-np.cumsum(one,axis=1)[:,:2])**2,axis=1)/2)),'ece':float(total),'n':int(len(y))}
+
+class GoalModel:
+    """Independent goals, optional Dixon-Coles low-score correction."""
+    def __init__(self,rho=0.): self.rho=rho
+    def fit(self,X,goals):
+        def estimator():
+            return make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),StandardScaler(),PoissonRegressor(alpha=1.,max_iter=200))
+        self.home=estimator().fit(X,np.asarray(goals)[:,0])
+        self.away=estimator().fit(X,np.asarray(goals)[:,1])
+        return self
+    def predict_proba(self,X):
+        h=np.clip(self.home.predict(X),.05,8.); a=np.clip(self.away.predict(X),.05,8.)
+        pmf=lambda v: np.stack([np.exp(-v)*v**i/math.factorial(i) for i in range(25)],axis=1)
+        p=pmf(h)[:,:,None]*pmf(a)[:,None,:]
+        rho=np.clip(np.full(len(h),self.rho),np.maximum(-.99/h,-.99/a),np.minimum(.99,.99/(h*a)))
+        p[:,0,0]*=1-h*a*rho; p[:,0,1]*=1+h*rho; p[:,1,0]*=1+a*rho; p[:,1,1]*=1-rho
+        return normalize_matrix(np.stack([np.tril(p,-1).sum(axis=(1,2)),np.trace(p,axis1=1,axis2=2),np.triu(p,1).sum(axis=(1,2))],axis=1))
+
+class BasePredictor:
+    def __init__(self,name): self.name=name
+    def fit(self,X,y,goals):
+        self.prior=(np.bincount(y,minlength=3)+1.)/(len(y)+3.)
+        if self.name=='Prior': self.model=None
+        elif self.name in ('Poisson','Dixon-Coles'):
+            self.model=GoalModel(0. if self.name=='Poisson' else -.08).fit(X,goals)
+        elif self.name=='Elo':
+            self.model=make_pipeline(StandardScaler(),LogisticRegression(C=.1,max_iter=400)).fit(X[:,[0,16,32]],y)
+        else: self.model=factory(self.name).fit(X,y)
+        return self
+    def predict(self,X):
+        if self.name=='Prior': return np.tile(self.prior,(len(X),1))
+        if self.name=='Elo': return normalize_matrix(self.model.predict_proba(X[:,[0,16,32]]))
+        return normalize_matrix(self.model.predict_proba(X))
+
+def independent_probability(base,X,T=1.,p=None):
+    if p is None: p=base.predict(X)
+    q=temperature(p,T)
+    # This uncertainty adjustment is included during every validation/test fold.
+    # Limit shrinkage to 30%; all estimates still use observed outcomes only.
+    strength=.70+.30*low_history_weight(X)
+    return normalize_matrix(q*strength[:,None]+base.prior[None,:]*(1-strength[:,None]))
+
+def recipe_parts(name):
+    if name=='Marktreferenz': return None,1.,0.
+    if name.startswith('Mix/'):
+        _,weight,temp,base=name.split('/',3); return base,float(temp),float(weight)
+    if name.startswith('Ind/'):
+        _,temp,base=name.split('/',2); return base,float(temp),None
+    raise ValueError('Unbekanntes Prognoserezept: '+name)
+
+class ForecastRecipe:
+    def __init__(self,name,base): self.name=name; self.base=base
+    def predict_proba(self,X):
+        _,T,w=recipe_parts(self.name)
+        features=X[:,:-3] if w is not None else X
+        independent=independent_probability(self.base,features,T)
+        if w is None: return independent
+        # A low-history club can never receive more model weight than the validated ceiling.
+        effective=w*low_history_weight(features)
+        return normalize_matrix(independent*effective[:,None]+normalize_matrix(X[:,-3:])*(1-effective[:,None]))
 
 def predict_model(model,name,X):
-    if name=='Marktreferenz': return X[:,-3:]
+    if name=='Marktreferenz': return normalize_matrix(X[:,-3:])
     return model.predict_proba(X)
 
-def train(rows,target=None,prepared=None):
+def stable_improvement(candidate,reference,fold_scores,gain=SELECTION_GAIN):
+    x=fold_scores.get(candidate,[]); y=fold_scores.get(reference,[])
+    if len(x)<2 or len(x)!=len(y): return False
+    # Same chronological validation matches; require improvement on a majority
+    # of windows and no material degradation on any one of them.
+    diffs=np.asarray(y)-np.asarray(x)
+    return bool(np.mean(diffs)>=gain and np.sum(diffs>0)>len(diffs)/2 and np.min(diffs)>=-FOLD_TOLERANCE)
+
+def select_recipe(scores,fold_scores,baseline,incumbent=None,market=False):
+    if baseline not in scores: return None
+    # A previous recipe is re-evaluated on the SAME validation windows, never
+    # compared to a stale score from a different historical sample.
+    active=baseline
+    if incumbent in scores and incumbent!=baseline and stable_improvement(incumbent,baseline,fold_scores): active=incumbent
+    for name in sorted(scores,key=lambda n:(scores[n],n)):
+        if name==active: continue
+        if not stable_improvement(name,active,fold_scores): continue
+        if name!=baseline and not stable_improvement(name,baseline,fold_scores): continue
+        active=name; break
+    return active
+
+def train(rows,target=None,prepared=None,incumbents=None):
     ordered=sorted(rows,key=lambda x:x['date'])
     X,y,days,state=prepared if prepared is not None else feature_set(ordered,shared=target is not None)
     if target is not None:
         keep=np.array([r['league']==target for r in ordered],bool)
         X,y,days=X[keep],y[keep],days[keep]
+        ordered=[r for r,k in zip(ordered,keep) if k]
     if len(y)<(150 if target in CUPS else 300) or len(set(y))<3: return None
-    # Split by distinct dates, not rows, with a truly later holdout.
-    distinct=np.unique(days); d1=distinct[int(len(distinct)*.60)]; d2=distinct[int(len(distinct)*.80)]
-    tr=days<d1; va=(days>=d1)&(days<d2); te=days>=d2
-    # Two expanding-window validation folds. The last 20% remains untouched until selection.
-    dv=distinct[int(len(distinct)*.70)]
-    regimes={}
-    for market in [False,True]:
-        ok=np.isfinite(X[:,-3:]).all(axis=1) if market else np.ones(len(y),bool)
-        Z=X.copy() if market else X[:,:-3].copy()
-        a,b,c=tr&ok,va&ok,te&ok
-        if min(a.sum(),b.sum(),c.sum())<(25 if target in CUPS else 50) or len(set(y[a]))<3 or len(set(y[a|b]))<3: continue
-        candidates=['Logit:0.03','Logit:0.1','Logit:1','Logit:3','Boost:7','Boost:15','Boost:31','Forest:6','Forest:12','Ensemble:0.25','Ensemble:0.50','Ensemble:0.75']+(['Marktreferenz'] if market else [])
-        folds=[(a,b&(days<dv)),((days<dv)&ok,b&(days>=dv))]
-        if any(v.sum()<25 or len(set(y[u]))<3 for u,v in folds): folds=[(a,b)]
-        scores={}
-        for name in candidates:
+    goals=np.asarray([[r['hg'],r['ag']] for r in ordered],float)
+    independent=X[:,:-3]
+    distinct=np.unique(days)
+    if len(distinct)<20: return None
+    # Three forward validation windows, final 20% completely excluded from selection.
+    cut=[distinct[int(len(distinct)*f)] for f in (.50,.60,.70,.80)]
+    te=days>=cut[-1]; pre=~te; market_ok=np.isfinite(X[:,-3:]).all(axis=1)
+    folds=[(days<lo,(days>=lo)&(days<hi)) for lo,hi in zip(cut[:-1],cut[1:])]
+    if any(v.sum()<20 or len(set(y[u]))<3 for u,v in folds):
+        # Sparse cup data: two longer windows, not a single lucky split.
+        cut=[distinct[int(len(distinct)*f)] for f in (.50,.65,.80)]
+        folds=[(days<lo,(days>=lo)&(days<hi)) for lo,hi in zip(cut[:-1],cut[1:])]
+    if any(v.sum()<15 or len(set(y[u]))<3 for u,v in folds): return None
+    names=[f'Ind/{T}/{base}' for base in BASE_RECIPES for T in (1.,1.2)]
+    mixes=[f'Mix/{w}/{T}/{base}' for base in BASE_RECIPES if base!='Prior' for T in (1.,1.2) for w in MARKET_WEIGHTS]
+    candidates={'False':names,'True':['Marktreferenz']+mixes}
+    predictions={k:defaultdict(list) for k in candidates}
+    n_fold={k:[] for k in candidates}
+    # Market samples must be sufficient in EVERY validation window and in holdout.
+    market_enabled=bool((te&market_ok).sum()>=25 and all((v&market_ok).sum()>=20 for u,v in folds))
+    for u,v in folds:
+        V=independent[v]; yy=y[v]; market_v=market_ok[v]
+        n_fold['False'].append(int(v.sum()))
+        if market_enabled:
+            n_fold['True'].append(int(market_v.sum()))
+            predictions['True']['Marktreferenz'].append(float(log_loss(yy[market_v],X[v][market_v,-3:],labels=[0,1,2])))
+        for base_name in BASE_RECIPES:
             try:
-                losses=[]; counts=[]
-                for u,v in folds:
-                    model=None if name=='Marktreferenz' else factory(name).fit(Z[u],y[u])
-                    losses.append(metrics(y[v],predict_model(model,name,Z[v]))['logloss']); counts.append(int(v.sum()))
-                scores[name]=round(float(np.average(losses,weights=counts)),12)
-            except (ValueError,FloatingPointError):
+                base=BasePredictor(base_name).fit(independent[u],y[u],goals[u])
+                raw_prediction=base.predict(V)
+                for T in (1.,1.2):
+                    q=independent_probability(base,V,T,p=raw_prediction)
+                    predictions['False'][f'Ind/{T}/{base_name}'].append(float(log_loss(yy,q,labels=[0,1,2])))
+                    if market_enabled and base_name!='Prior':
+                        weight=low_history_weight(V[market_v])
+                        for w in MARKET_WEIGHTS:
+                            alpha=w*weight[:,None]
+                            blend=normalize_matrix(q[market_v]*alpha+X[v][market_v,-3:]*(1-alpha))
+                            predictions['True'][f'Mix/{w}/{T}/{base_name}'].append(float(log_loss(yy[market_v],blend,labels=[0,1,2])))
+            except (ValueError,FloatingPointError,OverflowError,TypeError):
                 continue
-        if not scores: continue
-        best=min(scores,key=scores.get)
-        # Holdout is reporting only, never used to pick parameters.
-        frozen=None if best=='Marktreferenz' else factory(best).fit(Z[a|b],y[a|b])
-        test=metrics(y[c],predict_model(frozen,best,Z[c]))
-        baseline=metrics(y[c],Z[c,-3:]) if market else None
-        live=None if best=='Marktreferenz' else factory(best).fit(Z[ok],y[ok])
-        regimes[str(market)]={'name':best,'model':live,'test':test,'market_test':baseline,'validation':scores,'train_n':int(ok.sum()),'test_from':str(d2.date()),'validation_folds':len(folds)}
-    return {'state':state,'regimes':regimes,'n':len(y),'xg_n':int(sum(np.isfinite([r['xh'],r['xa']]).all() for r in rows if target is None or r['league']==target)),'last':str(max(days).date())}
+    regimes={}; incumbents=incumbents or {}
+    for k in ('False','True'):
+        if k=='True' and not market_enabled: continue
+        fs={n:[float(z) for z in v] for n,v in predictions[k].items() if len(v)==len(folds)}
+        scores={n:float(np.average(v,weights=n_fold[k])) for n,v in fs.items()}
+        baseline='Marktreferenz' if k=='True' else 'Ind/1.0/Prior'
+        best=select_recipe(scores,fs,baseline,incumbents.get(k),k=='True')
+        if best is None: continue
+        mask=te&(market_ok if k=='True' else np.ones(len(y),bool))
+        if not mask.any(): continue
+        base,T,w=recipe_parts(best)
+        def fit_recipe(sub):
+            return None if base is None else ForecastRecipe(best,BasePredictor(base).fit(independent[sub],y[sub],goals[sub]))
+        # The test set is for reporting only. Neither candidate, scope, nor weight
+        # is selected on its score; after reporting the chosen recipe is refitted.
+        frozen=fit_recipe(pre)
+        test=metrics(y[mask],predict_model(frozen,best,X[mask] if k=='True' else independent[mask]))
+        baseline_test=metrics(y[mask],X[mask,-3:]) if k=='True' else None
+        live=fit_recipe(np.ones(len(y),bool))
+        regimes[k]={'name':best,'model':live,'test':test,'market_test':baseline_test,'validation':scores,
+                    'fold_scores':fs,'selected_validation':scores[best],'train_n':len(y),
+                    'market_train_n':int(market_ok.sum()),'test_from':str(distinct[int(len(distinct)*.80)].date()),
+                    'validation_folds':len(folds),'selection_baseline':baseline,'incumbent':incumbents.get(k),
+                    'model_weight_ceiling':w if w is not None else None,'temperature':T,
+                    'decision':'Markt bleibt Referenz' if best=='Marktreferenz' else 'Mehrfenster-Prüfung bestanden' if best!=baseline else 'Konservative Basis'}
+    return {'state':state,'regimes':regimes,'n':len(y),'xg_n':int(sum(np.isfinite([r['xh'],r['xa']]).all() for r in ordered)),'last':str(max(days).date())}
+
 
 # FairOdds 6: optional providers. Secrets are read only in the server process.
 # Only aggregate derived context is published. No credentials or raw player records are committed.
@@ -375,7 +523,7 @@ class OptionalFeed:
         if self.stopped or self.used>=self.limit or time.monotonic()>self.deadline: raise RuntimeError('Abrufgrenze erreicht')
         self.used+=1
         try:
-            r=requests.get(self.base+path,params=params or {},headers={self.header:self.key,'User-Agent':'FairOdds research/6.4.1'},timeout=(5,15),allow_redirects=False)
+            r=requests.get(self.base+path,params=params or {},headers={self.header:self.key,'User-Agent':'FairOdds research/7.0'},timeout=(5,15),allow_redirects=False)
         except requests.RequestException:
             raise RuntimeError('Netzwerkfehler') from None
         if r.status_code in (401,429): self.stopped=True
@@ -800,6 +948,137 @@ def add_uefa_history(rows,errors,t):
     # Keep a visible, source-specific diagnostic when this fallback is available.
     if verified: print('UEFA: '+str(len(verified))+' verifizierte historische Sabah-Partien abgeglichen',flush=True)
 
+# Separate licenses and source archives; restricted API responses never enter these
+# files. Persistent files contain only normalized results with explicit provenance.
+OPEN_ARCHIVES={
+    'openliga':('openliga_results.json','ODbL-1.0','https://www.openligadb.de/','https://opendatacommons.org/licenses/odbl/1-0/'),
+    'xgmind':('xgmind_results.json','CC-BY-4.0','https://github.com/ddzyx/xgmind-football-xg-dataset','https://creativecommons.org/licenses/by/4.0/'),
+}
+QUALITY_PATH=ROOT/'state'/'model_quality.json'
+def read_json_safe(path,default):
+    try: return json.loads(path.read_text(encoding='utf-8')) if path.exists() else default
+    except (ValueError,OSError): return default
+
+def archive_source(r):
+    source=r.get('data_source','')
+    if source=='OpenLigaDB' or source.startswith('OpenLigaDB:'): return 'openliga'
+    if source=='xGMind': return 'xgmind'
+    return None
+
+def result_identity(r):
+    return archive_key(r['league'],r['date'].date(),r['home'],r['away'])
+
+def serialize_result(r,kind):
+    # No market, IDs or data from other providers. For OpenLigaDB strip the xG
+    # and shots that may have been attached by a different data source.
+    out={k:r[k] for k in ('league','home','away','hg','ag','data_source')}
+    out['date']=r['date'].isoformat()
+    for k in ('hs','as_','hst','ast','xh','xa'):
+        v=num(r.get(k)); out[k]=float(v) if kind=='xgmind' and np.isfinite(v) else None
+    return out
+
+def restore_open_results(rows,errors,t,root=None,years=10):
+    root=root or ROOT/'state'
+    statistics={}
+    min_day=pd.Timestamp(f'{season_year(t)-max(years,3)+1}-07-01',tz='UTC')
+    key_index={result_identity(r) for rr in rows.values() for r in rr}
+    occupied={(r['league'],r['date'],team(r[side])) for rr in rows.values() for r in rr for side in ('home','away')}
+    for kind,(filename,license,source,license_url) in OPEN_ARCHIVES.items():
+        path=root/filename; previous=read_json_safe(path,{})
+        if not isinstance(previous,dict) or (path.exists() and previous.get('schema')!=1):
+            errors.append(filename+': ungültiges Archiv; vorhandene Datei wird nicht überschrieben'); continue
+        records={}
+        restored=0; observed=0
+        for stored in previous.get('results',[]):
+            if not isinstance(stored,dict) or archive_source(stored)!=kind: continue
+            d=utc(stored.get('date')); h,a=stored.get('home'),stored.get('away')
+            hg,ag=num(stored.get('hg')),num(stored.get('ag')); l=stored.get('league')
+            if pd.isna(d) or d>=t.normalize() or not isinstance(h,str) or not isinstance(a,str) or team(h)==team(a) or not np.isfinite([hg,ag]).all() or min(hg,ag)<0 or not isinstance(l,str): continue
+            rr={**stored,'date':d.normalize(),'hg':hg,'ag':ag,'market':None}
+            for k in ('hs','as_','hst','ast','xh','xa'): rr[k]=num(stored.get(k))
+            key=result_identity(rr); records[key]=serialize_result(rr,kind)
+            slots={(l,rr['date'],team(h)),(l,rr['date'],team(a))}
+            if rr['date']<min_day or key in key_index or slots&occupied: continue
+            # Rehydrate only the exact, previously observed identities.
+            observe_club(rr['data_source'],h); observe_club(rr['data_source'],a)
+            rows[l].append(rr); key_index.add(key); occupied.update(slots); restored+=1
+        for l,rr in rows.items():
+            for r in rr:
+                if archive_source(r)!=kind or r['date']>=t.normalize(): continue
+                key=result_identity(r); records[key]=serialize_result(r,kind); observed+=1
+        payload={'schema':1,'license':license,'attribution':source,'license_url':license_url,
+                 'changes':'Normalisierte Spiel- und Ergebnisdaten; Fremdquellenfelder aus OpenLigaDB entfernt.',
+                 'results':[records[k] for k in sorted(records)]}
+        if payload!=previous: atomic_json(path,payload)
+        statistics[kind]={'stored':len(records),'restored':restored,'observed':observed}
+    return statistics
+
+def tipsaudit_history(rows,errors,t):
+    # Same-source pre-kickoff snapshot, no closing-line prices or retroactive picks.
+    # Join only to a score-bearing result on exact date/clubs AND 1X2.
+    url='https://raw.githubusercontent.com/tipsaudit/track-record-public/main/datasets/tipsaudit-predictions-all.csv'
+    matches=defaultdict(list)
+    try:
+        raw,stale=fetch(url,21600)
+        for r in read_csv(raw).to_dict('records'):
+            l=LLOOK.get(norm(r.get('league'))); d=utc(r.get('kickoff_utc'))
+            h,a=r.get('home'),r.get('away')
+            if not l or pd.isna(d) or d>=t.normalize() or not isinstance(h,str) or not isinstance(a,str): continue
+            if str(r.get('void_reason','')).strip().lower() not in ('','nan','none'): continue
+            if str(r.get('teams_reversed_after_logging','0')).strip() not in ('0','0.0','false','False'): continue
+            y={'1':0,'X':1,'2':2}.get(str(r.get('result')).upper())
+            q=prob([num(r.get('fair_prob_'+k)) for k in ('home','draw','away')])
+            if y is None or q is None: continue
+            h,a=contextual_team(h,l),contextual_team(a,l)
+            matches[(l,d.normalize(),team(h),team(a))].append((y,q))
+        if stale: errors.append('TipsAudit Historie: ältere Stichprobe')
+    except Exception as e: errors.append('TipsAudit Historie: '+type(e).__name__)
+    counts=defaultdict(int)
+    for l,rr in rows.items():
+        if l not in LEAGUES: continue
+        for r in rr:
+            key=(l,r['date'],team(r['home']),team(r['away']))
+            y=0 if r['hg']>r['ag'] else 1 if r['hg']==r['ag'] else 2
+            q=matches.get(key,[])
+            if len(q)==1 and q[0][0]==y:
+                r['market']=q[0][1]; counts[l]+=1
+    return dict(counts)
+
+def tipsaudit_settlements(t,errors):
+    # One match/outcome per exact date and club mapping; no void/reversed guesses.
+    out={}; ambiguous=set()
+    try:
+        raw,_=fetch('https://raw.githubusercontent.com/tipsaudit/track-record-public/main/data/latest.json',21600)
+        obj=json.loads(raw)
+        for r in obj.get('predictions',[]):
+            l=LLOOK.get(norm(r.get('league'))); d=utc(r.get('kickoff_utc')); h,a=r.get('home'),r.get('away')
+            if not l or pd.isna(d) or d+pd.Timedelta(hours=3)>t or not h or not a: continue
+            if r.get('settled') not in (True,1) or r.get('void_reason') or r.get('teams_reversed_after_logging') not in (0,False): continue
+            y={'1':0,'X':1,'2':2}.get(str(r.get('result')).upper())
+            if y is None: continue
+            h,a=contextual_team(h,l),contextual_team(a,l)
+            k=archive_key(l,d.date(),h,a)
+            if k in out and out[k]!=y: ambiguous.add(k)
+            out[k]=y
+    except Exception as e: errors.append('TipsAudit Ergebnisse: '+type(e).__name__)
+    return {k:v for k,v in out.items() if k not in ambiguous}
+
+def selected_scope(local,global_,incumbent_scope=None):
+    if not local: return global_
+    if not global_: return local
+    # Compare selected recipes, not the best score of a rejected challenger.
+    def compare(a,b):
+        x=a.get('fold_scores',{}).get(a['name'],[]); y=b.get('fold_scores',{}).get(b['name'],[])
+        return stable_improvement('a','b',{'a':x,'b':y})
+    incumbent=global_ if incumbent_scope=='übergreifend' else local
+    challenger=local if incumbent is global_ else global_
+    return challenger if compare(challenger,incumbent) else incumbent
+
+def coverage_reduced(count,last,prior):
+    if not prior: return False
+    return bool(count<prior.get('n',0)*.95 or (prior.get('last') and (not last or last<prior['last'])))
+
+
 def collect(years=10):
     current=season_year(now()); jobs=[]; errors=[]; rows=defaultdict(list); schedule={}
     for league,code in LEAGUES.items():
@@ -845,9 +1124,12 @@ def collect(years=10):
     append_api_cups(rows,errors)
     add_uefa_history(rows,errors,now())
     for l in UEFA_LEAGUE_PHASE: merge_xg(rows[l],ix)
+    open_stats=restore_open_results(rows,errors,now(),years=years)
+    for l,rr in rows.items(): merge_xg(rr,ix)
     pro_extra,_=pro_training(rows,errors)
     extra,pitch_schedule=pitch_training(rows,errors)
     extra.update(pro_extra)
+    extra['open_archive']=open_stats
     blocked=source_conflicts(club_registry())
     for l,rr in rows.items():
         unique={}
@@ -855,6 +1137,7 @@ def collect(years=10):
             if row_conflicted(r,blocked): continue
             unique.setdefault((r['date'],team(r['home']),team(r['away'])),r)
         rows[l]=list(unique.values())
+    extra['market_history']=tipsaudit_history(rows,errors,now())
     for l,fx in pitch_schedule.items():
         if l not in GER and fx: schedule[l]=fx
     return rows,schedule,errors,extra
@@ -863,9 +1146,15 @@ def refresh_training(years=10):
     rows,schedules,errors,extra=collect(years); old={}
     path=DATA/'models.joblib'
     if path.exists():
-        try: old=joblib.load(path).get('models',{})
+        try:
+            cached=joblib.load(path); old=cached.get('models',{}) if cached.get('schema')=='7.0' else {}
         except Exception as e: errors.append('Modellcache nicht lesbar; Neutraining: '+type(e).__name__)
-    models={}
+    manifest=read_json_safe(QUALITY_PATH,{})
+    if not isinstance(manifest,dict): manifest={}
+    window_start=season_year(now())-years+1
+    rolled=manifest.get('window_start',window_start)<window_start
+    prior=manifest.get('leagues',{})
+    models={}; quality={}
     current_registry=club_registry()
     registry=merge_registry(read_registry(),current_registry)
     registry['conflicts']=current_registry['conflicts']
@@ -883,33 +1172,60 @@ def refresh_training(years=10):
     def valid(r): return not row_conflicted(r,blocked) and not ({team(r['home']),team(r['away'])}&ambiguous)
     if registry['conflicts']: errors.append('Vereinsregister: Konflikte werden quellenbezogen geprüft; länderübergreifende Identitätskonflikte bleiben gesperrt')
     all_rows=sorted([r for rr in rows.values() for r in rr if valid(r)],key=lambda r:r['date'])
+    global_loss=bool(manifest.get('global_count') and len(all_rows)<(.85 if rolled else .95)*manifest['global_count'])
     shared=feature_set(all_rows,shared=True)
-    for l,rr in rows.items():
-        if l not in LEAGUES: continue
-        rr=[r for r in rr if valid(r)]
-        print(f'{l}: {len(rr)} Spiele',flush=True)
+    retained=[]
+    for l in LEAGUES:
+        rr=[r for r in rows.get(l,[]) if valid(r)]
+        count=len(rr); last=str(max(r['date'] for r in rr).date()) if rr else None
+        prev=prior.get(l,{}) or ({'n':old[l]['n'],'last':old[l]['last'],'regimes':{k:{'name':v['name'],'scope':v.get('scope')} for k,v in old[l]['regimes'].items()}} if l in old else {})
+        print(f'{l}: {count} Spiele',flush=True)
+        if coverage_reduced(count,last,{**prev,'n':prev.get('n',0)*(.85/.95 if rolled else 1.)}) or global_loss:
+            if l in old:
+                models[l]=old[l]; quality[l]=prev; retained.append(l)
+                errors.append(l+': Trainingsdaten unvollständig; vorheriges geprüftes Modell beibehalten')
+                continue
+            # A cache loss must not silently erase the durable coverage baseline.
+            errors.append(l+': Trainingshistorie unvollständig und Modellcache fehlt; Markt-Fallback, keine ungeprüfte Neuberechnung')
+            quality[l]=prev
+            continue
         try:
-            # Never replace a complete archive by a much smaller partial fetch.
-            if l in old and (len(rr)<old[l]['n'] or (rr and str(max(r['date'] for r in rr).date())<old[l]['last'])): raise ValueError('unvollständiger Datenabruf')
-            global_m=train(all_rows,target=l,prepared=shared)
-            local_m=None if l in CUPS else train(rr)
+            previous=prev.get('regimes',{})
+            def inc(scope):
+                return {k:v['name'] for k,v in previous.items() if v.get('scope')==scope}
+            global_m=train(all_rows,target=l,prepared=shared,incumbents=inc('übergreifend'))
+            local_m=None if l in CUPS or not rr else train(rr,incumbents=inc('Liga'))
             m=local_m if local_m and local_m['regimes'] else global_m
-            if m and m['regimes']:
-                for k,v in m['regimes'].items(): v['scope']='übergreifend' if m is global_m else 'Liga'; v['state']=m['state']
-                if global_m and m is not global_m:
-                    m['shared_fallback']={}
-                    for k,g in global_m['regimes'].items():
-                        g['scope']='übergreifend'; g['state']=global_m['state']; m['shared_fallback'][k]=g
-                        local=m['regimes'].get(k)
-                        # Identical target rows and temporal splits; test data not used for selection.
-                        if local is None or min(g['validation'].values())<min(local['validation'].values()): m['regimes'][k]=g
-                        if local is not None:
-                            m['regimes'][k]['scope_comparison']={'Liga':{'validation':min(local['validation'].values()),'test':local['test']['logloss']},'übergreifend':{'validation':min(g['validation'].values()),'test':g['test']['logloss']}}
-                models[l]=m
-        except Exception as e: errors.append(f'{l}: Training {type(e).__name__}')
-    for l,m in old.items(): models.setdefault(l,m)
+            if not m or not m['regimes']: raise ValueError('Keine validierte Prognose')
+            if local_m:
+                for k,v in local_m['regimes'].items(): v['scope']='Liga'; v['state']=local_m['state']
+            if global_m:
+                for k,v in global_m['regimes'].items(): v['scope']='übergreifend'; v['state']=global_m['state']
+            if local_m and local_m['regimes'] and global_m:
+                locals_=dict(local_m['regimes']); globals_=global_m['regimes']; m['shared_fallback']={}
+                for k in set(locals_)|set(globals_):
+                    v,g=locals_.get(k),globals_.get(k)
+                    winner=selected_scope(v,g,previous.get(k,{}).get('scope'))
+                    m['regimes'][k]=winner
+                    # An alternate state remains available for clubs missing local history;
+                    # market recipes of either scope already enforce the same validation gate.
+                    if g: m['shared_fallback'][k]=g
+                    if v and g:
+                        winner['scope_comparison']={'Liga':{'validation':v['selected_validation'],'test':v['test']['logloss']},'übergreifend':{'validation':g['selected_validation'],'test':g['test']['logloss']}}
+            m['trained_at']=now().isoformat()
+            models[l]=m
+            quality[l]={'n':count,'last':last,'regimes':{k:{'name':v['name'],'scope':v.get('scope'),'validation':v['selected_validation']} for k,v in m['regimes'].items()}}
+        except Exception as e:
+            errors.append(f'{l}: Training {type(e).__name__}: {str(e)[:160]}')
+            if l in old: models[l]=old[l]; retained.append(l)
+            if prev: quality[l]=prev
     if not models: raise RuntimeError('Kein validiertes Modell verfügbar; Veröffentlichung abgebrochen')
-    obj={'models':models,'schedule':schedules,'errors':errors,'trained':now().isoformat(),'results':recent_results({l:[r for r in rr if valid(r)] for l,rr in rows.items()}),'extra':extra,'registry':registry}
+    # Preserve the last accepted coverage baseline and recipes even if Actions
+    # evicts its binary model cache. No raw third-party data in this manifest.
+    atomic_json(QUALITY_PATH,{'schema':1,'window_start':manifest.get('window_start',window_start) if global_loss else window_start,'leagues':quality,'global_count':manifest.get('global_count',len(all_rows)) if global_loss else len(all_rows)})
+    obj={'schema':'7.0','models':models,'schedule':schedules,'errors':errors,'trained':now().isoformat(),
+         'results':recent_results({l:[r for r in rr if valid(r)] for l,rr in rows.items()}),
+         'extra':extra,'registry':registry,'retained':retained}
     temp=path.with_suffix('.tmp'); joblib.dump(obj,temp); temp.replace(path)
     return obj
 
@@ -1195,7 +1511,7 @@ def forecast(obj):
     live_blocked=source_conflicts(registry)
     for r in fixtures:
         m=obj.get('models',{}).get(r['league']); p=r['market'] if not stale else None; market=p; shadow=None; source='Marktreferenz (Rückfall)' if p is not None else 'Keine ausreichenden Daten'
-        issues=[]; counts=[0,0]; scope=None
+        issues=[]; counts=[0,0]; shadow_counts=[0,0]; scope=None; market_weight=1. if market is not None else None
         if r.get('kickoff_unknown'): issues.append('Anstoßzeit noch nicht bekannt; keine Live-Auswertung')
         if p is None:
             issues.append('Marktdaten veraltet' if stale else ('Mehrdeutige Marktdaten-Zuordnung' if r.get('market_match_count',0)>1 else 'Keine zugeordnete Marktreferenz'))
@@ -1221,6 +1537,7 @@ def forecast(obj):
                 return None,None
             no_market,ss=choose_mode('False')
             if no_market:
+                shadow_counts=[ss.t.get(club_id(r[z]),{}).get('games',0) for z in ('home','away')]
                 sx=ss.features(r['home'],r['away'],t.normalize(),None,r['league'])[None,:-3]
                 try: shadow=prob(predict_model(no_market['model'],no_market['name'],sx)[0])
                 except (ValueError,TypeError,FloatingPointError,IndexError) as e:
@@ -1232,17 +1549,25 @@ def forecast(obj):
                 try: q=prob(predict_model(mode['model'],mode['name'],x)[0])
                 except (ValueError,TypeError,FloatingPointError,IndexError) as e:
                     q=None; issues.append('Modell nicht auswertbar: '+type(e).__name__)
-                if q is not None: p=q; scope=mode.get('scope','Liga'); source='Automatische Auswahl: '+mode['name']+' · '+scope
-                elif p is None and shadow is not None: p=shadow; scope=no_market.get('scope','Liga'); source='Validiertes Modell ohne Marktdaten · '+scope
-            elif p is None and shadow is not None: p=shadow; scope=no_market.get('scope','Liga'); source='Validiertes Modell ohne Marktdaten · '+scope
+                if q is not None:
+                    counts=[state.t.get(club_id(r[z]),{}).get('games',0) for z in ('home','away')]
+                    p=q; scope=mode.get('scope','Liga'); source='Automatische Auswahl: '+mode['name']+' · '+scope
+                    if market is not None and mode['name'].startswith('Mix/'):
+                        market_weight=float(1.-recipe_parts(mode['name'])[2]*low_history_weight(x[:,:-3])[0])
+                elif p is None and shadow is not None: p=shadow; counts=shadow_counts; scope=no_market.get('scope','Liga'); source='Validiertes Modell ohne Marktdaten · '+scope
+            elif p is None and shadow is not None: p=shadow; counts=shadow_counts; scope=no_market.get('scope','Liga'); source='Validiertes Modell ohne Marktdaten · '+scope
             if min(counts)<5:
                 for name,n in zip((r['home'],r['away']),counts):
                     if n<5: issues.append(f'{name}: {n} historische Spiele zugeordnet (mind. 5 erforderlich; Vereinsname oder Datenabdeckung prüfen)')
             elif mode is None: issues.append('Kein validiertes Modell für diese Datenlage')
         elif not ({team(r['home']),team(r['away'])}&ambiguous) and not row_conflicted(r,live_blocked): issues.append('Kein validiertes Wettbewerbsmodell')
         if p is None: source='Keine ausreichenden Daten: '+'; '.join(issues)
-        rows.append(dict(league=r['league'],home=r['home'],away=r['away'],kickoff=r['kickoff'].isoformat(),round=r['round'],official=r['official'],current=r['current'],fixture_source=r.get('data_source',''),fixture_date=fixture_day(r),kickoff_unknown=bool(r.get('kickoff_unknown')),p=p.tolist() if p is not None else None,market=market.tolist() if market is not None and not stale else None,shadow=shadow.tolist() if shadow is not None else None,context=context.get(archive_key(r['league'],r['kickoff'].date(),r['home'],r['away']),[None]*6),source=source,club_ids=[club_id(r['home']),club_id(r['away'])],historical_counts=counts,scope=scope,diagnostics=issues,market_available=market is not None))
-    report={l:{'n':m['n'],'xg_n':m['xg_n'],'last':m['last'],'regimes':{k:{kk:vv for kk,vv in v.items() if kk not in ('model','state')} for k,v in m['regimes'].items()}} for l,m in obj.get('models',{}).items()}
+        # Evidence level, not a statistical confidence interval.
+        if market is None and min(counts)<12 and p is not None: issues.append('Geringe Historie – Prognose mit erhöhter Unsicherheit')
+        if market is None and 'Prior' in source: issues.append('Nur Wettbewerbsbasis, kein überzeugendes individuelles Modell')
+        if p is not None and market is not None and float(np.max(np.abs(p-market)))>.10: issues.append('Abweichung zur Marktreferenz über 10 Prozentpunkte')
+        rows.append(dict(league=r['league'],home=r['home'],away=r['away'],kickoff=r['kickoff'].isoformat(),round=r['round'],official=r['official'],current=r['current'],fixture_source=r.get('data_source',''),fixture_date=fixture_day(r),kickoff_unknown=bool(r.get('kickoff_unknown')),p=p.tolist() if p is not None else None,market=market.tolist() if market is not None and not stale else None,shadow=shadow.tolist() if shadow is not None else None,context=context.get(archive_key(r['league'],r['kickoff'].date(),r['home'],r['away']),[None]*6),source=source,club_ids=[club_id(r['home']),club_id(r['away'])],historical_counts=counts,shadow_counts=shadow_counts,scope=scope,diagnostics=issues,market_available=market is not None,market_weight=market_weight if market is not None else None))
+    report={l:{'n':m['n'],'xg_n':m['xg_n'],'last':m['last'],'trained_at':m.get('trained_at'),'retained':l in obj.get('retained',[]),'regimes':{k:{kk:vv for kk,vv in v.items() if kk not in ('model','state')} for k,v in m['regimes'].items()}} for l,m in obj.get('models',{}).items()}
     finished_at=now()
     rows=[r for r in rows if utc(r['kickoff'])>finished_at]
     for l in LEAGUES:
@@ -1251,7 +1576,7 @@ def forecast(obj):
         for r in rr:
             if r['p'] is None:
                 print(f'  Fehlende Quote: {r["home"]} – {r["away"]} | Historie {r["historical_counts"]} | '+ '; '.join(r['diagnostics']),flush=True)
-    return {'version':'6.4.1','updated':finished_at.isoformat(),'trained':obj.get('trained'),'rows':rows,'report':report,'errors':errors,'market_stale':stale,'extra_coverage':obj.get('extra',{}).get('counts',{}),'club_registry':registry,'optional_status':{'pitch':bool(os.getenv(PITCH_KEY)), 'cup':bool(os.getenv(SPORT_KEY)),'injury':bool(os.getenv(PRO_KEY))}}
+    return {'version':'7.0','updated':finished_at.isoformat(),'trained':obj.get('trained'),'rows':rows,'report':report,'errors':errors,'market_stale':stale,'extra_coverage':obj.get('extra',{}).get('counts',{}),'open_archive':obj.get('extra',{}).get('open_archive',{}),'market_history':obj.get('extra',{}).get('market_history',{}),'club_registry':registry,'optional_status':{'pitch':bool(os.getenv(PITCH_KEY)), 'cup':bool(os.getenv(SPORT_KEY)),'injury':bool(os.getenv(PRO_KEY))}}
 
 def json_scalar(x):
     if isinstance(x,np.generic): return x.item()
@@ -1317,51 +1642,56 @@ def recent_results(rows):
 
 
 # Prospective calibration: learn from frozen forecasts, never from retrospectively reconstructed context.
-def calibration_features(e):
+def live_candidate(e,name):
     base=prob(e.get('base',e.get('p'))); market=prob(e.get('market')); shadow=prob(e.get('shadow'))
     if base is None: return None
-    arr=[]
-    for p in (base,market,shadow): arr.extend(np.log(p).tolist() if p is not None else [np.nan]*3)
-    raw=e.get('context',[None]*8)
-    arr.extend([num(x) for x in (raw+[None]*8)[:8]] if isinstance(raw,list) and len(raw) in (6,8) else [np.nan]*8)
-    arr.extend([int(e.get('league')==l) for l in LEAGUES])
-    return np.array(arr,float)
-
-def calib_model(c):
-    return make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),StandardScaler(),LogisticRegression(C=c,max_iter=400))
+    if name=='Basis': return base
+    if name=='Markt': return market
+    if name.startswith('Temp/'):
+        return temperature(base[None,:],float(name.split('/')[1]))[0]
+    if name.startswith('Mix/'):
+        if market is None or shadow is None: return None
+        w=float(name.split('/')[1]); games=min(e.get('shadow_counts',e.get('historical_counts',[0,0])))
+        alpha=w*games/(games+12.)
+        return prob((1-alpha)*market+alpha*shadow)
+    return None
 
 def learn_live(entries,t):
-    # Models per horizon and per available information pattern. Data from a later kickoff must never train an earlier forecast.
-    es=[e for e in entries.values() if 'y' in e and e.get('base') is not None and calibration_features(e) is not None and utc(e.get('settled'))<t]
+    # Only prospective V7 records. Earlier versions' frozen predictions remain
+    # in the scoreboard, but cannot calibrate a changed prediction architecture.
+    es=[e for e in entries.values() if e.get('model_version')=='7.0' and 'y' in e and
+        prob(e.get('base')) is not None and utc(e.get('settled'))<t]
     out={}; summary={}
     for horizon in ('early','late'):
         for market_ok in (False,True):
             key=horizon+(' / Markt' if market_ok else ' / ohne Markt')
-            group=sorted([e for e in es if e.get('horizon','early')==horizon and (prob(e.get('market')) is not None)==market_ok],key=lambda e:utc(e['captured']))
-            n=len(group); summary[key]={'n':n,'active':False}
-            if n<150: continue
-            # Time splits with a two-day purge at each boundary; settlement timestamp also enforced.
-            v=utc(group[int(n*.6)]['captured']); test=utc(group[int(n*.8)]['captured']);
-            tr=[e for e in group if utc(e['settled'])<v-pd.Timedelta(days=2)]
-            va=[e for e in group if v<=utc(e['captured'])<test and utc(e['settled'])<test-pd.Timedelta(days=2)]
-            te=[e for e in group if utc(e['captured'])>=test]
-            if min(len(tr),len(va),len(te))<25 or len(set(e['y'] for e in tr))<3: continue
-            def xy(g): return np.array([calibration_features(e) for e in g]),np.array([e['y'] for e in g],int)
-            X,Y=xy(tr); V,Yv=xy(va); T,Yt=xy(te)
-            base_v=np.array([e['base'] for e in va]); base_t=np.array([e['base'] for e in te]); candidates={'Basis':metrics(Yv,base_v)['logloss']}
-            if market_ok: candidates['Markt']=metrics(Yv,np.array([e['market'] for e in va]))['logloss']
-            for c in (.01,.05,.2,1.):
-                model=calib_model(c).fit(X,Y); candidates[str(c)]=metrics(Yv,model.predict_proba(V))['logloss']
-            best=min(candidates,key=candidates.get); base_loss=metrics(Yt,base_t)['logloss']
-            summary[key].update({'selection':best,'validation':candidates,'test_base':base_loss,'test_n':len(te)})
-            if best=='Basis' or candidates[best]>candidates['Basis']-.005: continue
-            if best=='Markt': p=np.array([e['market'] for e in te]); model=None
-            else:
-                A,B=xy(tr+va); frozen=calib_model(float(best)).fit(A,B); p=frozen.predict_proba(T); model=calib_model(float(best)).fit(*xy(group))
-            test_loss=metrics(Yt,p)['logloss']; summary[key]['test_selected']=test_loss
-            # Deployment gate uses the holdout; its score is therefore a gate, not a fully independent final performance claim.
-            if test_loss>=base_loss: continue
-            summary[key]['active']=True; out[(horizon,market_ok)]=(best,model)
+            group=sorted([e for e in es if e.get('horizon','early')==horizon and
+                          (prob(e.get('market')) is not None)==market_ok and
+                          (not market_ok or prob(e.get('shadow')) is not None)],key=lambda e:utc(e['captured']))
+            n=len(group); summary[key]={'n':n,'active':False,'required':200,
+                                       'method':'Prospektive V7-Prognosen; zwei zeitliche Validierungsfenster, jüngste 20 % nur Bericht'}
+            if n<200: continue
+            # Calibration recipes have no fitted coefficients; choose only from
+            # predeclared convex mixes or temperatures, on chronological windows.
+            cuts=[utc(group[int(n*f)]['captured']) for f in (.40,.60,.80)]
+            folds=[[e for e in group if lo<=utc(e['captured'])<hi and utc(e['settled'])<hi] for lo,hi in zip(cuts[:-1],cuts[1:])]
+            holdout=[e for e in group if utc(e['captured'])>=cuts[-1]]
+            if min([len(g) for g in folds]+[len(holdout)])<25: continue
+            candidates=['Basis','Markt']+[f'Mix/{w}' for w in MARKET_WEIGHTS] if market_ok else ['Basis']+[f'Temp/{x}' for x in (.9,1.15,1.3,1.5)]
+            def score_group(g,name):
+                return metrics([e['y'] for e in g],[live_candidate(e,name) for e in g])
+            fs={name:[score_group(g,name)['logloss'] for g in folds] for name in candidates}
+            scores={name:float(np.average(v,weights=[len(g) for g in folds])) for name,v in fs.items()}
+            selection=select_recipe(scores,fs,'Basis')
+            # Market-aware challengers must not be worse than market on the same
+            # validation windows. Final holdout remains reporting only.
+            if market_ok and selection not in ('Basis','Markt') and not stable_improvement(selection,'Markt',fs):
+                selection='Markt' if stable_improvement('Markt','Basis',fs) else 'Basis'
+            base_test=score_group(holdout,'Basis')
+            chosen_test=score_group(holdout,selection)
+            summary[key].update({'selection':selection,'validation':scores,'test_base':base_test['logloss'],
+                                 'test_selected':chosen_test['logloss'],'test_n':len(holdout),'test_ece':chosen_test['ece']})
+            if selection!='Basis': summary[key]['active']=True; out[(horizon,market_ok)]=selection
     return out,summary
 
 def horizon_at(t,k):
@@ -1373,11 +1703,14 @@ def apply_live_learning(payload,arc):
     for r in payload['rows']:
         r['base']=r.get('p'); horizon=None if r.get('kickoff_unknown') else horizon_at(t,utc(r['kickoff']))
         if horizon is None or r['base'] is None: continue
-        candidate=models.get((horizon,prob(r.get('market')) is not None)); x=calibration_features(r)
-        if not candidate or x is None: continue
-        name,model=candidate
-        p=prob(r.get('market')) if name=='Markt' else prob(model.predict_proba(x[None,:])[0])
-        if p is not None: r['p']=p.tolist(); r['source']='Adaptives Live-Modell ('+horizon+')'
+        name=models.get((horizon,prob(r.get('market')) is not None))
+        if not name: continue
+        p=live_candidate(r,name)
+        if p is not None:
+            r['p']=p.tolist(); r['source']='Adaptives Live-Modell ('+horizon+') · '+name
+            if name=='Markt': r['market_weight']=1.
+            elif name.startswith('Mix/'):
+                games=min(r.get('shadow_counts',r.get('historical_counts',[0,0]))); r['market_weight']=1-float(name.split('/')[1])*games/(games+12.)
     payload['calibration']=summary
     return payload
 
@@ -1385,9 +1718,9 @@ def apply_live_learning(payload,arc):
 ARCHIVE=ROOT/'state'/'history.json'
 def update_archive(payload,results,path=ARCHIVE):
     # The first available forecast in the 1–24 h window is frozen; no retrospective replacement.
-    arc=json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'version':1,'source_attribution':'https://tipsaudit.com/ ; https://football-data.co.uk/ ; https://www.openligadb.de/ ; https://pitchapi.dev/ ; https://www.api-football.com/ ; https://sportsapipro.com/ ; https://touchlinewire.com/ ; https://github.com/openfootball/football.json ; https://github.com/ddzyx/xgmind-football-xg-dataset ; '+UEFA_SABAH_SOURCE,'predictions':{},'training':{}}
+    arc=json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'version':1,'source_attribution':'https://tipsaudit.com/ ; https://github.com/tipsaudit/track-record-public (CC BY 4.0) ; https://football-data.co.uk/ ; https://www.openligadb.de/ ; https://pitchapi.dev/ ; https://www.api-football.com/ ; https://sportsapipro.com/ ; https://touchlinewire.com/ ; https://github.com/openfootball/football.json ; https://github.com/ddzyx/xgmind-football-xg-dataset ; '+UEFA_SABAH_SOURCE,'predictions':{},'training':{}}
     if arc.get('version')!=1: raise ValueError('Unbekannte Archivversion')
-    arc['source_attribution']='https://tipsaudit.com/ ; https://football-data.co.uk/ ; https://www.openligadb.de/ ; https://pitchapi.dev/ ; https://www.api-football.com/ ; https://sportsapipro.com/ ; https://touchlinewire.com/ ; https://github.com/openfootball/football.json ; https://github.com/ddzyx/xgmind-football-xg-dataset ; '+UEFA_SABAH_SOURCE
+    arc['source_attribution']='https://tipsaudit.com/ ; https://github.com/tipsaudit/track-record-public (CC BY 4.0) ; https://football-data.co.uk/ ; https://www.openligadb.de/ ; https://pitchapi.dev/ ; https://www.api-football.com/ ; https://sportsapipro.com/ ; https://touchlinewire.com/ ; https://github.com/openfootball/football.json ; https://github.com/ddzyx/xgmind-football-xg-dataset ; '+UEFA_SABAH_SOURCE
     t=utc(payload['updated']); entries=arc['predictions']; history=arc['training']
     existing_keys={normalize_archive_key(k) for k in entries}
     try: payload=apply_live_learning(payload,arc)
@@ -1405,14 +1738,14 @@ def update_archive(payload,results,path=ARCHIVE):
         if normalize_archive_key(k) in existing_keys: continue
         existing_keys.add(normalize_archive_key(k))
         market=prob(r.get('market'))
-        entries[k]={'league':r['league'],'home':r['home'],'away':r['away'],'kickoff':kick.isoformat(),'captured':t.isoformat(),'p':p.tolist(),'market':market.tolist() if market is not None else None,'source':r['source'],'trained':payload.get('trained'),'base':r.get('base',r.get('p')),'shadow':r.get('shadow'),'context':r.get('context',[None]*8),'horizon':horizon,'result_key':base_key}
+        entries[k]={'league':r['league'],'home':r['home'],'away':r['away'],'kickoff':kick.isoformat(),'captured':t.isoformat(),'p':p.tolist(),'market':market.tolist() if market is not None else None,'source':r['source'],'trained':payload.get('trained'),'model_version':'7.0','historical_counts':r.get('historical_counts',[0,0]),'shadow_counts':r.get('shadow_counts',[0,0]),'base':r.get('base',r.get('p')),'shadow':r.get('shadow'),'context':r.get('context',[None]*8),'horizon':horizon,'result_key':base_key}
     for k,e in entries.items():
         result_key=normalize_archive_key(e.get('result_key',k))
         if 'y' not in e and result_key in results and t>=utc(e['kickoff'])+pd.Timedelta(hours=3):
             e['y']=int(results[result_key]); e['settled']=t.isoformat()
     trained=payload.get('trained')
     if trained and trained not in history:
-        history[trained]={l:{'n':r['n'],'xg_n':r['xg_n'],'regimes':{k:{'name':v['name'],'test':v['test'],'market_test':v.get('market_test'),'test_from':v.get('test_from'),'validation':v['validation'],'validation_folds':v.get('validation_folds',1),'scope':v.get('scope','Liga'),'scope_comparison':v.get('scope_comparison',{})} for k,v in r['regimes'].items()}} for l,r in payload['report'].items()}
+        history[trained]={l:{'n':r['n'],'xg_n':r['xg_n'],'retained':r.get('retained',False),'trained_at':r.get('trained_at'),'regimes':{k:{'name':v['name'],'test':v['test'],'market_test':v.get('market_test'),'test_from':v.get('test_from'),'validation':v['validation'],'validation_folds':v.get('validation_folds',1),'selected_validation':v.get('selected_validation'),'decision':v.get('decision'),'model_weight_ceiling':v.get('model_weight_ceiling'),'scope':v.get('scope','Liga'),'scope_comparison':v.get('scope_comparison',{})} for k,v in r['regimes'].items()}} for l,r in payload['report'].items()}
     # Avoid unnecessary commits if nothing changes, and never write model weights or raw source files.
     encoded=json.dumps(arc,ensure_ascii=False,allow_nan=False,default=json_scalar,separators=(',',':'))
     if not path.exists() or path.read_text(encoding='utf-8')!=encoded: atomic_json(path,arc)
@@ -1428,6 +1761,8 @@ def update_archive(payload,results,path=ARCHIVE):
         if paired and (not curve or curve[-1]['n']!=len(paired)):
             curve.append({'n':len(paired),'model':score(paired,'p')['logloss'],'market':score(paired,'market')['logloss']})
         live[l]['curve']=curve[-120:]
+        trio=[e for e in done if e.get('model_version')=='7.0' and prob(e.get('shadow')) is not None and prob(e.get('market')) is not None]
+        live[l]['v7_matched']={'n':len(trio),'combined':score(trio,'p'),'independent':score(trio,'shadow'),'market':score(trio,'market')}
     payload['late_report']={l:{'captured':sum(e['league']==l and e.get('horizon')=='late' for e in entries.values()),'settled':sum(e['league']==l and e.get('horizon')=='late' and 'y' in e for e in entries.values())} for l in LEAGUES}
     payload['live_report']=live
     payload['training_history']=[{'trained':stamp,'leagues':history[stamp]} for stamp in sorted(history)[-90:]]
@@ -1439,14 +1774,26 @@ def update_archive(payload,results,path=ARCHIVE):
     for l in LEAGUES:
         rr=[r for r in payload['rows'] if r['league']==l and r['current']]; rep=payload['report'].get(l,{})
         payload['data_quality'][l]={'fixtures':len(rr),'quotes':sum(r.get('p') is not None for r in rr),'identified':sum(min(r.get('historical_counts',[0,0]))>=1 for r in rr),'history':sum(min(r.get('historical_counts',[0,0]))>=5 for r in rr),'market':sum(r.get('market_available',False) for r in rr),'lineups':sum(any(x is not None for x in r.get('context',[None]*8)[2:4]) for r in rr),'injuries':sum(any(x is not None for x in r.get('context',[None]*8)[4:6]) for r in rr),'ratings':sum(any(x is not None for x in r.get('context',[None]*8)[6:8]) for r in rr),'xg_n':rep.get('xg_n',0),'n':rep.get('n',0),'fixture_sources':sorted({r.get('fixture_source','') for r in rr if r.get('fixture_source')}),'unknown_kickoffs':sum(r.get('kickoff_unknown',False) for r in rr),'registry_clubs':len(reg.get('clubs',{})),'registry_conflicts':len({(c['source'],tuple(c['names'])) for c in reg.get('conflicts',[])})}
-    # No raw market probabilities in the website payload: it still displays one final prognosis.
+    # Display the attributed fair market reference and the separate independent model, not bookmaker tips.
     for r in payload['rows']:
         r['context_status']={'lineup': 'bestätigt' if r.get('context',[None]*6)[2:4]==[1,1] else 'prognostiziert/teilweise' if any(x is not None for x in r.get('context',[None]*6)[2:4]) else 'nicht verfügbar','injuries':any(x is not None for x in r.get('context',[None]*6)[4:6])}
+        market=prob(r.get('market')); independent=prob(r.get('shadow')); p=prob(r.get('p'))
+        r['market_reference']=market.tolist() if market is not None else None
+        r['independent_reference']=independent.tolist() if independent is not None else None
+        r['market_deviation_pp']=round(100*float(np.max(np.abs(p-market))),1) if p is not None and market is not None else None
+        r['data_confidence']='gering' if min(r.get('historical_counts',[0,0]))<12 or 'Prior' in r.get('source','') else ('ohne Markt' if market is None else 'Markt verfügbar')
         for key in ('market','shadow','base','context'): r.pop(key,None)
     return payload
 
 def publish(obj):
-    payload=update_archive(forecast(obj),obj.get('results',{}))
+    payload=forecast(obj)
+    results=dict(obj.get('results',{})); current=tipsaudit_settlements(utc(payload['updated']),payload['errors'])
+    # Never settle with contradictory independent result sources.
+    conflicts={k for k in current if k in results and current[k]!=results[k]}
+    results.update({k:v for k,v in current.items() if k not in conflicts})
+    for k in conflicts: results.pop(k,None)
+    if conflicts: payload['errors'].append(str(len(conflicts))+' widersprüchliche Ergebniszuordnungen nicht abgerechnet')
+    payload=update_archive(payload,results)
     atomic_json(ROOT/'site'/'data.json',payload)
 
 def load():
@@ -1576,7 +1923,26 @@ def main():
             assert not row_conflicted(schedules['Europa League'][0],source_conflicts(club_registry()))
         finally:
             globals()['fetch']=original_fetch; globals()['OptionalFeed']=original_feed
-        print('FairOdds 6.4.1 selftest OK'); return
+        # V7 regression checks: robust recipe gate and probability constraints.
+        fs={'base':[.9,.9,.9],'lucky':[.85,.91,.92],'stable':[.89,.89,.89]}
+        assert not stable_improvement('lucky','base',fs)
+        assert stable_improvement('stable','base',fs)
+        assert select_recipe({k:np.mean(v) for k,v in fs.items()},fs,'base')=='stable'
+        x=np.zeros((2,33)); x[1,[1,17]]=200
+        assert low_history_weight(x)[0]==0 and 0<low_history_weight(x)[1]<1
+        assert np.allclose(temperature(np.array([[.2,.3,.5]]),1.2).sum(axis=1),1)
+        assert coverage_reduced(189,'2026-12-01',{'n':245,'last':'2026-12-01'})
+        assert not coverage_reduced(245,'2026-12-02',{'n':245,'last':'2026-12-01'})
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            z=defaultdict(list)
+            z['Bundesliga']=[dict(league='Bundesliga',date=utc('2026-10-01'),home='Test Archive A',away='Test Archive B',hg=2,ag=1,data_source='OpenLigaDB',market=np.array([.5,.2,.3]),hs=np.nan,as_=np.nan,hst=np.nan,ast=np.nan,xh=2.,xa=1.)]
+            restore_open_results(z,[],at,root=Path(d))
+            empty=defaultdict(list)
+            restored=restore_open_results(empty,[],at,root=Path(d))
+            assert restored['openliga']['restored']==1 and empty['Bundesliga'][0]['market'] is None
+            assert np.isnan(empty['Bundesliga'][0]['xh'])
+        print('FairOdds 7.0 selftest OK'); return
     if args.action=='train': publish(refresh_training(args.years))
     elif args.action=='refresh': publish(load())
     else:
@@ -1596,6 +1962,10 @@ def main():
         import functools
         handler=functools.partial(SimpleHTTPRequestHandler,directory=str(ROOT/'site'))
         server=ThreadingHTTPServer(('127.0.0.1',8765),handler); webbrowser.open('http://127.0.0.1:8765'); print('http://127.0.0.1:8765'); server.serve_forever()
-if __name__=='__main__': main()
+if __name__=='__main__':
+    # Persist classes under importable module name fair, not runner-specific __main__.
+    import fair as _entry
+    _entry.main()
+
 
 
