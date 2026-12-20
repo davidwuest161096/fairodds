@@ -24,7 +24,7 @@ jobs:
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
-      MODEL_SCHEMA: '6.4.1'
+      MODEL_SCHEMA: '7.0'
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -38,10 +38,11 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: data
-          key: fair641-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: fair70-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            fair641-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-
-            fair641-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-
+            fair70-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-
+            fair70-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-
+            fair70-${{ runner.os }}-
             fair641-${{ runner.os }}-
             fair64-${{ runner.os }}-
             fair62-${{ runner.os }}-
@@ -64,7 +65,7 @@ jobs:
           FORCE_TRAINING: ${{ inputs.force_training }}
           DAY: ${{ steps.date.outputs.day }}
         run: |
-          if [ "$FORCE_TRAINING" != "true" ] && [ -f data/models.joblib ] && [ "$(cat data/training_day.txt 2>/dev/null || true)" = "$DAY" ] && python -c 'import fair; assert fair.load().get("models")'; then
+          if [ "$FORCE_TRAINING" != "true" ] && [ -f data/models.joblib ] && [ "$(cat data/training_day.txt 2>/dev/null || true)" = "$DAY" ] && python -c 'import fair; obj=fair.load(); assert obj.get("schema")=="7.0" and obj.get("models")'; then
             python fair.py refresh
             echo "trained=false" >> "$GITHUB_OUTPUT"
           else
@@ -111,6 +112,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f state/history.json state/clubs.json
+          for f in state/openliga_results.json state/xgmind_results.json state/model_quality.json; do
+            if [ -f "$f" ]; then git add -f "$f"; fi
+          done
           if ! git diff --cached --quiet; then
             git commit -m "Archive FairOdds forecasts and training metrics [skip ci]"
             if ! git push origin HEAD:main; then
@@ -166,4 +170,5 @@ jobs:
         uses: actions/deploy-pages@v5.0.1
         with:
           timeout: 600000
+
 
