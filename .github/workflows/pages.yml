@@ -26,7 +26,11 @@ jobs:
       OPENBLAS_NUM_THREADS: '2'
       MODEL_SCHEMA: '7.0'
     steps:
+      # Scheduled/manual runs can wait while an earlier run archives data.
+      # Use the current branch tip AFTER the concurrency lock is acquired.
       - uses: actions/checkout@v6
+        with:
+          ref: refs/heads/main
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -117,11 +121,24 @@ jobs:
           done
           if ! git diff --cached --quiet; then
             git commit -m "Archive FairOdds forecasts and training metrics [skip ci]"
-            if ! git push origin HEAD:main; then
+            # Retry a racing push only if Git can preserve both histories.
+            # Never force-push or choose one side of a history conflict.
+            for attempt in 1 2 3; do
+              if git push origin HEAD:main; then
+                exit 0
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "::error::Archiv konnte nach drei Versuchen nicht gesichert werden. Neuen Workflow starten."
+                exit 1
+              fi
+              sleep "$((attempt * 3))"
               git fetch origin main
-              git rebase origin/main
-              git push origin HEAD:main
-            fi
+              if ! git rebase origin/main; then
+                git rebase --abort
+                echo "::error::Gleichzeitige Archivänderung: Bestehende Historie bleibt unverändert. Bitte einen neuen Workflow vom aktuellen main-Stand starten."
+                exit 1
+              fi
+            done
           fi
       - uses: actions/configure-pages@v5
       - name: Upload Pages artifact
