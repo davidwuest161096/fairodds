@@ -8,24 +8,26 @@ on:
         default: false
   schedule:
     - cron: '17,47 * * * *'
-permissions:
-  contents: write
-  pages: write
-  id-token: write
+
 concurrency:
   group: fair-odds-pages
   cancel-in-progress: false
+
 jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pages: read
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
+      MODEL_SCHEMA: '6.4'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
@@ -33,22 +35,25 @@ jobs:
       - id: date
         run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
       - id: restore
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: data
-          key: fair62-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: fair64-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            fair62-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-
-            fair62-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-
+            fair64-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-${{ steps.date.outputs.day }}-
+            fair64-${{ runner.os }}-${{ hashFiles('fair.py', 'requirements.txt') }}-
+            fair64-${{ runner.os }}-
             fair62-${{ runner.os }}-
             fair61-${{ runner.os }}-
             fair6-${{ runner.os }}-
       - name: Migrate cached source data
         run: |
-          if [ "$(cat data/model_schema.txt 2>/dev/null || true)" != "6.2" ]; then
+          mkdir -p data
+          if [ "$(cat data/model_schema.txt 2>/dev/null || true)" != "$MODEL_SCHEMA" ]; then
             rm -f data/models.joblib data/training_day.txt
           fi
-      - run: python -m py_compile fair.py && python fair.py selftest
+      - name: Verify code
+        run: python -m py_compile fair.py && python fair.py selftest
       - name: Train or refresh
         id: train
         env:
@@ -58,18 +63,45 @@ jobs:
           FORCE_TRAINING: ${{ inputs.force_training }}
           DAY: ${{ steps.date.outputs.day }}
         run: |
-          if [ "$FORCE_TRAINING" != "true" ] && [ -f data/models.joblib ] && [ "$(cat data/training_day.txt 2>/dev/null || true)" = "$DAY" ]; then
+          if [ "$FORCE_TRAINING" != "true" ] && [ -f data/models.joblib ] && [ "$(cat data/training_day.txt 2>/dev/null || true)" = "$DAY" ] && python -c 'import fair; assert fair.load().get("models")'; then
             python fair.py refresh
             echo "trained=false" >> "$GITHUB_OUTPUT"
           else
             python fair.py train --years 10
             printf '%s' "$DAY" > data/training_day.txt
-            printf '%s' '6.2' > data/model_schema.txt
+            printf '%s' "$MODEL_SCHEMA" > data/model_schema.txt
             echo "trained=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Save training state
-        if: steps.train.outputs.trained == 'true'
-        uses: actions/cache/save@v4
+      - name: Validate generated data
+        run: |
+          python - <<'PY'
+          import json, math
+          from pathlib import Path
+          p=json.loads(Path('site/data.json').read_text())
+          assert isinstance(p.get('rows'),list) and p.get('updated') and p.get('report')
+          for r in p['rows']:
+              v=r.get('p')
+              if v is not None:
+                  assert len(v)==3 and all(math.isfinite(x) and 0<x<1 for x in v) and abs(sum(v)-1)<1e-6
+          PY
+      - id: checkpoint
+        name: Determine source-cache checkpoint
+        env:
+          TRAINED: ${{ steps.train.outputs.trained }}
+        run: |
+          now=$(date -u +%s)
+          last=$(cat data/source_checkpoint.txt 2>/dev/null || echo 0)
+          if ! [[ "$last" =~ ^[0-9]+$ ]]; then last=0; fi
+          if [ "$TRAINED" = "true" ] || [ "$((now-last))" -ge 21600 ]; then
+            printf '%s' "$now" > data/source_checkpoint.txt
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "save=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save training and refreshed source state
+        if: steps.checkpoint.outputs.save == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
         with:
           path: data
           key: ${{ steps.restore.outputs.cache-primary-key }}
@@ -80,11 +112,56 @@ jobs:
           git add -f state/history.json state/clubs.json
           if ! git diff --cached --quiet; then
             git commit -m "Archive FairOdds forecasts and training metrics [skip ci]"
-            git push origin HEAD:main
+            if ! git push origin HEAD:main; then
+              git fetch origin main
+              git rebase origin/main
+              git push origin HEAD:main
+            fi
           fi
       - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
-      - uses: actions/deploy-pages@v4
+          retention-days: 3
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+    steps:
+      - name: Wait until Pages artifact is visible
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The upload may complete before the GitHub REST API indexes the artifact.
+          for delay in 5 10 15 20 30 30; do
+            count=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '[.artifacts[] | select(.name=="github-pages" and (.expired|not))] | length' | awk '{n+=$1} END{print n+0}') || count=0
+            if [ "$count" = "1" ]; then
+              echo "Pages artifact available."
+              exit 0
+            fi
+            sleep "$delay"
+          done
+          echo "::error::Pages artifact is not uniquely visible; rerun the failed deployment job."
+          exit 1
+      - name: Deploy to GitHub Pages
         id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v5.0.1
+        with:
+          timeout: 240000
+      - name: Wait before deployment retry
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+      - name: Retry deployment
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v5.0.1
+        with:
+          timeout: 600000
